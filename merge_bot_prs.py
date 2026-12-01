@@ -580,6 +580,89 @@ def check_ci_status(pr):
     return ci_running, ci_passing
 
 
+JOB_URL = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
+# The aggregator job each workflow exposes as its required check. It fails
+# whenever anything it needs did not succeed, including a lost job.
+REQUIRED_STATUS_CHECK_SUFFIX = ".required-status-check"
+LOST_JOB_RERUNS = 2
+
+
+def job_never_ran(pr, job_id):
+    """True if the job was cancelled before any runner picked it up.
+
+    A job that hit its timeout-minutes is also CANCELLED, but it has a runner
+    and steps: that is a real failure, and re-running it would hide it.
+    """
+    job = json.loads(run_gh([
+        "api", f"repos/{pr['repository']}/actions/jobs/{job_id}",
+        "--jq", "{runner_name, steps: (.steps | length)}",
+    ], label=pr["label"]))
+    return not job["runner_name"] and not job["steps"]
+
+
+def lost_job_runs(pr):
+    """Run ids to re-run if every failure is a job that never got a runner.
+
+    macOS jobs are cancelled after 25-75 minutes in the queue without ever
+    getting a runner -- 18 of them on 2026-12-01, cause unknown. Each one fails
+    the PR's required check, and nothing short of a re-run brings it back.
+    Returns an empty set when any failure is something else.
+    """
+    lost, collateral = set(), []
+    for check in pr["statusCheckRollup"]:
+        if check_passing(check):
+            continue
+        match = JOB_URL.search(check.get("detailsUrl") or "")
+        if match is None:
+            return set()
+        run_id, job_id = match.groups()
+        if check_name(check).endswith(REQUIRED_STATUS_CHECK_SUFFIX):
+            collateral.append(run_id)
+        elif check.get("conclusion") == "CANCELLED" and job_never_ran(pr, job_id):
+            lost.add(run_id)
+        else:
+            return set()
+    if not lost or not set(collateral) <= lost:
+        return set()
+    return lost
+
+
+def rerun_lost_jobs(pr, poll_interval=5, max_attempts=12):
+    """Re-run jobs that never got a runner. Returns the PR with CI settled again,
+    or None if the failures are anything else."""
+    runs = lost_job_runs(pr)
+    if not runs:
+        return None
+    for run_id in sorted(runs):
+        log(pr["label"], f"run {run_id} lost a job before it got a runner, re-running")
+        run_gh(["run", "rerun", run_id, "--repo", pr["repository"], "--failed"],
+               label=pr["label"])
+    # The rollup keeps the old conclusions until GitHub queues the new attempt,
+    # and nothing pending reads as "CI finished" to wait_for_ci.
+    for _ in range(max_attempts):
+        time.sleep(poll_interval)
+        pr = get_pr(pr)
+        if pending_checks(pr) or not is_open(pr):
+            break
+    if not is_open(pr):
+        return pr
+    return wait_for_ci(pr)
+
+
+def retry_lost_jobs(pr):
+    """The PR after up to LOST_JOB_RERUNS re-runs of jobs that never ran."""
+    for _ in range(LOST_JOB_RERUNS):
+        if check_ci_status(pr)[1]:
+            return pr
+        fresh = rerun_lost_jobs(pr)
+        if fresh is None:
+            return pr
+        pr = fresh
+        if not is_open(pr):
+            return pr
+    return pr
+
+
 def wait_for_rebase(pr, poll_interval=15):
     waited = 0
     while True:
@@ -798,11 +881,21 @@ def process_pr(pr, debug=False):
         _, ci_passing = check_ci_status(pr)
 
     if not ci_passing:
+        pr = retry_lost_jobs(pr)
+        if not is_open(pr):
+            return pr["state"].lower()
+        _, ci_passing = check_ci_status(pr)
+        if not ci_passing and lost_job_runs(pr):
+            log(pr["label"], f"jobs still lost after {LOST_JOB_RERUNS} re-runs: "
+                             f"{', '.join(failing_checks(pr))}")
+            return "ci-lost-jobs"
+
+    if not ci_passing:
         log(pr["label"], f"CI failing: {', '.join(failing_checks(pr)) or 'unknown'}")
         fresh = rebase_when_behind(pr, debug)
         if fresh is None:
             return "ci-failed"
-        pr = fresh
+        pr = retry_lost_jobs(fresh)
         if not is_open(pr):
             return pr["state"].lower()
         _, ci_passing = check_ci_status(pr)
