@@ -369,6 +369,14 @@ def commit_provenance_problem(pr):
     return None
 
 
+def changed_workflow_files(pr):
+    files = paginated(
+        f"repos/{pr['repository']}/pulls/{pr['number']}/files?per_page=100",
+        pr["label"],
+    )
+    return [file for file in files if file["filename"].startswith(WORKFLOW_DIR)]
+
+
 def workflow_diff_problem(pr):
     """Reason a workflow file change is not a plain action bump, or None.
 
@@ -376,13 +384,7 @@ def workflow_diff_problem(pr):
     repository's secrets, so a workflow edit is the most valuable thing to slip
     into a bot PR. Genuine bumps only ever move `uses:` lines or version pins.
     """
-    files = paginated(
-        f"repos/{pr['repository']}/pulls/{pr['number']}/files?per_page=100",
-        pr["label"],
-    )
-    for file in files:
-        if not file["filename"].startswith(WORKFLOW_DIR):
-            continue
+    for file in changed_workflow_files(pr):
         patch = file.get("patch")
         if patch is None:
             # No patch means the file was renamed or the diff was too large to
@@ -860,8 +862,8 @@ def process_pr(pr, debug=False):
     if merge_state in {"DIRTY", "DRAFT"}:
         return merge_state.lower()
 
-    label_names = {label["name"] for label in pr["labels"]}
-    if label_names & {"github_actions", "github-actions"}:
+    # Not the label: renovate labels version pins in workflows `regex`.
+    if changed_workflow_files(pr):
         fresh = rebase_when_behind(pr, debug)
         if fresh is None:
             # Falling through here would read CI off the old head and merge on
