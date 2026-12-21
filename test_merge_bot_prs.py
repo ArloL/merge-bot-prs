@@ -181,6 +181,56 @@ class ProcessPrTest(TestCase):
         self.assertIn("--disable-auto", run_gh.call_args.args[0])
 
 
+def found(number):
+    """A PR as get_all_prs returns it."""
+    return {"number": number, "repository": "ArloL/x", "label": f"[ArloL/x#{number}]"}
+
+
+class OrderTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.workflow = {1}
+        self.patch("changed_workflow_files",
+                   side_effect=lambda pr: ["w"] if pr["number"] in self.workflow else [])
+        self.get_pr = self.patch(
+            "get_pr", side_effect=lambda pr: make_pr(number=pr["number"]))
+        self.calls = []
+        self.patch("enable_auto_merge",
+                   side_effect=lambda pr: self.calls.append(("enable", pr["number"])))
+        self.patch("process_pr", side_effect=self.process)
+
+    def process(self, pr, debug=False):
+        self.calls.append(("process", pr["number"]))
+        return "merged"
+
+    def test_split_keeps_order(self):
+        self.workflow = {1, 3}
+        first, last = merge_bot_prs.split_by_coordination([found(n) for n in (1, 2, 3, 4)])
+        self.assertEqual([pr["number"] for pr in first], [2, 4])
+        self.assertEqual([pr["number"] for pr in last], [1, 3])
+
+    def test_lookup_error_goes_last(self):
+        def lookup(pr):
+            if pr["number"] == 1:
+                raise GhError("nope")
+            return []
+        self.patch("changed_workflow_files", side_effect=lookup)
+        first, last = merge_bot_prs.split_by_coordination([found(1), found(2)])
+        self.assertEqual([pr["number"] for pr in first], [2])
+        self.assertEqual([pr["number"] for pr in last], [1])
+
+    def test_enables_whole_first_group_before_processing(self):
+        merge_bot_prs.process_repository([found(1), found(2), found(3)])
+        self.assertEqual(self.calls, [("enable", 2), ("enable", 3), ("process", 2),
+                                      ("process", 3), ("process", 1)])
+
+    def test_error_while_enabling_keeps_the_tally(self):
+        self.get_pr.side_effect = [GhError("nope"), *(make_pr(number=n) for n in (3, 2, 3, 1))]
+        results = merge_bot_prs.process_repository([found(1), found(2), found(3)])
+        self.assertEqual([(label, outcome) for label, outcome, _ in results],
+                         [(f"[ArloL/x#{n}]", "merged") for n in (2, 3, 1)])
+
+
 class GetPrTest(TestCase):
     def test_requests_auto_merge_fields(self):
         run_gh = self.patch("run_gh", return_value="{}")

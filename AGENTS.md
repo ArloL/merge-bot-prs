@@ -29,18 +29,20 @@ uv run merge_bot_prs.py --count 5     # process at most N PRs in total (useful f
 
 Requires `gh` CLI authenticated with sufficient org-level access.
 
+Run `uv run python -m unittest` before pushing; no CI job does.
+
 When a fix to `merge_bot_prs.py` lands mid-run, `pkill -f merge_bot_prs.py` and relaunch with the same flags — the running process keeps the old code for hours otherwise, and a fresh run re-finds every PR.
 
 ## How it works
 
 1. Searches for all open PRs authored by `app/dependabot` or `app/renovate` across the org (up to 1000 each).
 2. Groups PRs by repository, then processes each repo in parallel using a thread pool. The search repeats every `SEARCH_INTERVAL` (300s) for as long as the run lasts, so PRs opened mid-run are picked up without waiting for anything else to finish.
-3. Within each repo, PRs are processed serially.
+3. Within each repo, PRs that change no workflow file go first (`split_by_coordination`). Auto-merge is enabled on every eligible one, then all PRs are processed serially, workflow PRs last.
 
 Per-PR logic (`process_pr`):
 - If `mergeStateStatus` is `DIRTY`, ask the bot to regenerate the branch (`dirty-regenerating`); skip if `DRAFT`.
 - If the PR changes a file in `.github/workflows/` and is behind the base branch, bring the branch up to date (see below — dependabot is rebased directly, renovate is asked to rebase itself).
-- Wait for all CI checks to complete, for at most `CI_TIMEOUT` (2h).
+- Wait for all CI checks to complete, for at most `CI_TIMEOUT` (2h), enabling auto-merge from the second poll on so the PR still merges if the run dies.
 - If CI failed only because jobs never got a runner, re-run them (`retry_lost_jobs`, at most twice).
 - If CI failed, attempt a rebase (in case the failure was due to being out of date) and re-check.
 - If CI passed, wait for `mergeStateStatus` to become `CLEAN` or `HAS_HOOKS` (handles rulesets like code scanning that finish after CI). If code scanning blocks while the branch is behind base, its merge ref is stale and no amount of waiting helps — the branch is refreshed instead (see below).
@@ -64,6 +66,11 @@ Useful detail that is on by default: the failing check names behind `ci_passing=
 
 - **`mergeStateStatus` is checked before merging** — not just CI. GitHub rulesets (e.g. required code scanning) can keep a PR `BLOCKED` even after all CI checks pass. The `wait_for_clean` function polls until the status is mergeable.
 - **Whether to rebase first is decided by changed files, not labels** (`changed_workflow_files`). Renovate labels by manager, so version pins in workflows (`customManagers:githubActionsVersions`) get `regex`, not `github-actions`. On 2026-12-20 rss-to-mail#546 and #548 skipped the rebase that way and four PRs merged in 40s. By the time their `version` jobs ran, `main` had newer workflow files, and GitHub refused three of the tag pushes: `GITHUB_TOKEN` lacks the `workflows` permission. The rebase only spaces merges out by one CI run; nothing waits for the `version` job on `main`.
+- **Only one workflow PR per repo may have auto-merge at a time**, enabled by `wait_for_ci` after its rebase. Enabling them all lets GitHub merge them together, which is the refused tag push above.
+- **Enable auto-merge with the `enablePullRequestAutoMerge` mutation, not `gh pr merge --auto`.** `gh` merges on the spot when the PR is `CLEAN` or `UNSTABLE`; the mutation returns an error instead.
+- **Auto-merge only waits for required checks** (`can_auto_merge`). A pending commit status such as `renovate/stability-days` is not required and would be merged past, so it keeps auto-merge off. `BLOCKED` is demanded because a repo without required checks (`nvd-cves`) never reports it, and there auto-merge would wait for nothing.
+- **Failing to enable auto-merge is never an outcome.** `enable_auto_merge` swallows `GhError`, because the script drives the PR to a merge anyway.
+- **Auto-merge does not get a PR past a stale merge ref.** If base moves while the script is not running, code scanning blocks the PR until the next run gives it a new head.
 - **Getting a behind branch up to date differs by bot**:
   - **dependabot** — the branch is rebased directly via `gh pr update-branch --rebase` (`update_branch`). Commenting `@dependabot rebase` does *not* work: dependabot only rebases when the files it manages would change, so a PR sitting behind on commits that touch unrelated files gets an immediate "Looks like this PR is already up-to-date with main!" and never moves. Re-commenting produces the same reply, so `wait_for_rebase` would spin forever — hence it no longer waits on `is_behind` for dependabot PRs.
   - **renovate** — still triggered by checking `- [x] <!-- rebase-check -->` in the PR body. Renovate's `rebaseCheck` honours the box unconditionally, so it has none of dependabot's refusal behaviour. It is deliberately *not* switched to `update-branch`: that rewrites the commit's committer to the running user, and renovate's `isBranchModified` inspects both author and committer email, so the PR would be treated as human-edited and abandoned.
@@ -99,6 +106,7 @@ Useful detail that is on by default: the failing check names behind `ci_passing=
 
 `verify_pr` runs immediately before the merge and refuses anything it cannot vouch for. It is deliberately narrow: it guards against someone with write access pushing to a bot branch, not against a compromised dependency itself.
 
+- **With auto-merge on, the head is pinned only at the moment of enabling.** GitHub keeps auto-merge on when an account or app with write access pushes, so such a push can merge unverified. `verify_and_disarm` switches it off when a run finds a `foreign-commit` or `unsigned-commit`. Other refusals leave it on: the user may have enabled it by hand because the script refuses the PR.
 - **`gh` reports bot logins two different ways.** `gh pr view --json author` gives the app slug (`app/dependabot`), the REST commits API gives the bot user (`dependabot[bot]`). Hence the separate `BOT_AUTHORS` and `BOT_COMMIT_LOGINS`. Getting this wrong is quiet: `is_dependabot` silently sends every dependabot PR down the renovate path.
 - **The commit author login is forgeable; the signature is not.** Anyone with write access can push a commit with dependabot's author email, and GitHub resolves `author.login` from that email. So `commit_provenance_problem` requires each commit to be *both* authored by a bot *and* signed (`verification.verified`), because genuine bot commits are created through the API and signed by GitHub's web-flow key.
 - **`update_branch` is the one legitimate unsigned commit.** Rebasing via `gh pr update-branch` re-creates the commit with the running user as committer and no signature — so an unsigned commit is accepted only when its committer is `gh_login()`. This exception is why the check cannot simply be `verified == true`; a sweep of 80 merged bot PRs found exactly one commit in this shape, and it was ours.
