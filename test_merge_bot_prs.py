@@ -8,6 +8,7 @@ HEAD = "a" * 40
 RUNNING = {"name": "main", "status": "IN_PROGRESS", "conclusion": ""}
 PASSED = {"name": "main", "status": "COMPLETED", "conclusion": "SUCCESS"}
 FAILED = {"name": "main", "status": "COMPLETED", "conclusion": "FAILURE"}
+ENABLED = {"enabledAt": "2026-12-21T00:00:00Z"}
 
 
 def make_pr(**overrides):
@@ -31,6 +32,7 @@ def make_pr(**overrides):
 class TestCase(unittest.TestCase):
     def setUp(self):
         self.patch("log")
+        self.armed = self.patch("_armed", new=set())
 
     def patch(self, name, **kwargs):
         patcher = mock.patch.object(merge_bot_prs, name, **kwargs)
@@ -65,8 +67,6 @@ class CanAutoMergeTest(TestCase):
 
 
 class EnableAutoMergeTest(TestCase):
-    ENABLED = {"enabledAt": "2026-12-21T00:00:00Z"}
-
     def setUp(self):
         super().setUp()
         self.verify = self.patch("verify_pr", return_value=None)
@@ -96,16 +96,16 @@ class EnableAutoMergeTest(TestCase):
         self.run_gh.assert_not_called()
 
     def test_already_enabled(self):
-        pr = make_pr(autoMergeRequest=self.ENABLED)
+        pr = make_pr(autoMergeRequest=ENABLED)
         self.assertTrue(merge_bot_prs.enable_auto_merge(pr))
         self.run_gh.assert_not_called()
 
     def test_pushed_to_after_enabling(self):
-        for refusal in ("foreign-commit", "unsigned-commit"):
+        for refusal in ("foreign-commit", "unsigned-commit", "changes-requested"):
             with self.subTest(refusal):
                 self.run_gh.reset_mock()
                 self.verify.return_value = refusal
-                pr = make_pr(autoMergeRequest=self.ENABLED)
+                pr = make_pr(autoMergeRequest=ENABLED)
                 self.assertFalse(merge_bot_prs.enable_auto_merge(pr))
                 self.run_gh.assert_called_once_with(
                     ["pr", "merge", "1", "--repo", "ArloL/x", "--disable-auto"],
@@ -113,7 +113,7 @@ class EnableAutoMergeTest(TestCase):
 
     def test_hand_enabled_stays_on(self):
         self.verify.return_value = "workflow-edited"
-        merge_bot_prs.enable_auto_merge(make_pr(autoMergeRequest=self.ENABLED))
+        merge_bot_prs.enable_auto_merge(make_pr(autoMergeRequest=ENABLED))
         self.run_gh.assert_not_called()
 
     def test_gh_error_is_not_fatal(self):
@@ -145,11 +145,30 @@ class WaitForCiTest(TestCase):
         self.enable.assert_called_once_with(polls[2])
 
     def test_checks_pr_that_already_has_auto_merge(self):
-        polls = [make_pr(mergeStateStatus="UNKNOWN", autoMergeRequest={"enabledAt": "x"})
+        polls = [make_pr(mergeStateStatus="UNKNOWN", autoMergeRequest=ENABLED)
                  for _ in range(2)]
         self.get_pr.side_effect = [*polls, make_pr(statusCheckRollup=[PASSED])]
         merge_bot_prs.wait_for_ci(make_pr())
         self.enable.assert_called_once_with(polls[1])
+
+    def wait_with_pending_status(self):
+        run_gh = self.patch("run_gh", return_value="")
+        status = {"context": "renovate/stability-days", "state": "PENDING"}
+        pending = make_pr(statusCheckRollup=[RUNNING, status],
+                          autoMergeRequest=ENABLED)
+        self.get_pr.side_effect = [pending, make_pr(statusCheckRollup=[PASSED])]
+        merge_bot_prs.wait_for_ci(make_pr())
+        return run_gh
+
+    def test_late_pending_status_disarms(self):
+        self.armed.add(("ArloL/x", 1))
+        run_gh = self.wait_with_pending_status()
+        run_gh.assert_called_once()
+        self.assertIn("--disable-auto", run_gh.call_args.args[0])
+        self.assertEqual(self.armed, set())
+
+    def test_late_pending_status_leaves_hand_enabled_on(self):
+        self.wait_with_pending_status().assert_not_called()
 
     def test_merged_by_github_while_waiting(self):
         merged = make_pr(state="MERGED")
@@ -168,11 +187,38 @@ class MergePrTest(TestCase):
         ]
         self.assertEqual(merge_bot_prs.merge_pr(make_pr()), "merged")
 
+    def test_base_branch_modified_is_retried(self):
+        self.patch("time")
+        self.patch("subprocess").run.side_effect = [
+            mock.Mock(returncode=1, stderr="Base branch was modified. Review and "
+                                           "try the merge again."),
+            mock.Mock(returncode=0, stderr=""),
+        ]
+        self.assertEqual(merge_bot_prs.merge_pr(make_pr()), "merged")
+
+    def fail_merge(self, merged):
+        self.patch("subprocess").run.return_value = mock.Mock(
+            returncode=1, stderr="Pull Request is not mergeable")
+        self.patch("run_gh", return_value=f"{merged}\n")
+        return merge_bot_prs.merge_pr(make_pr())
+
+    def test_error_on_a_merged_pr_is_merged(self):
+        self.assertEqual(self.fail_merge("true"), "merged")
+
+    def test_error_on_an_unmerged_pr_is_raised(self):
+        with self.assertRaises(GhError):
+            self.fail_merge("false")
+
 
 class ProcessPrTest(TestCase):
+    def test_already_merged_pr_is_left_alone(self):
+        files = self.patch("changed_workflow_files")
+        self.assertEqual(merge_bot_prs.process_pr(make_pr(state="MERGED")), "merged")
+        files.assert_not_called()
+
     def test_tampered_pr_loses_auto_merge(self):
         pr = make_pr(mergeStateStatus="CLEAN", statusCheckRollup=[PASSED],
-                     autoMergeRequest={"enabledAt": "x"})
+                     autoMergeRequest=ENABLED)
         self.patch("get_pr", return_value=pr)
         self.patch("changed_workflow_files", return_value=[])
         self.patch("verify_pr", return_value="foreign-commit")
@@ -229,6 +275,50 @@ class OrderTest(TestCase):
         results = merge_bot_prs.process_repository([found(1), found(2), found(3)])
         self.assertEqual([(label, outcome) for label, outcome, _ in results],
                          [(f"[ArloL/x#{n}]", "merged") for n in (2, 3, 1)])
+
+
+class WorkflowPrTest(TestCase):
+    """Only one workflow PR per repo may have auto-merge at a time."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch("changed_workflow_files", return_value=["w"])
+        self.get_pr = self.patch(
+            "get_pr", side_effect=lambda pr: make_pr(number=pr["number"]))
+        self.process = self.patch("process_pr")
+        self.run_gh = self.patch("run_gh", return_value="")
+
+    def test_unmerged_pr_is_disarmed_before_the_next(self):
+        def process(pr, debug=False):
+            if pr["number"] == 2:
+                self.assertIn("--disable-auto", self.run_gh.call_args.args[0])
+                return "merged"
+            self.armed.add(("ArloL/x", 1))
+            raise merge_bot_prs.CiTimeout("slow")
+        self.process.side_effect = process
+        results = merge_bot_prs.process_repository([found(1), found(2)])
+        self.assertEqual([outcome for _, outcome, _ in results], ["ci-timeout", "merged"])
+        self.run_gh.assert_called_once()
+
+    def test_pr_armed_by_an_earlier_run_goes_first(self):
+        self.get_pr.side_effect = lambda pr: make_pr(
+            number=pr["number"],
+            autoMergeRequest=ENABLED if pr["number"] == 2 else None)
+        self.process.return_value = "merged"
+        results = merge_bot_prs.process_repository([found(1), found(2)])
+        self.assertEqual([label for label, _, _ in results], ["[ArloL/x#2]", "[ArloL/x#1]"])
+
+
+class UnexpectedErrorTest(TestCase):
+    def test_pre_pass_keeps_the_tally(self):
+        self.patch("process_pr", return_value="merged")
+        for failing in ("changed_workflow_files", "enable_auto_merge"):
+            with self.subTest(failing):
+                self.patch("changed_workflow_files", return_value=[])
+                self.patch("enable_auto_merge")
+                self.patch("get_pr", side_effect=lambda pr: make_pr(number=pr["number"]))
+                self.patch(failing, side_effect=ValueError("bad json"))
+                self.assertEqual(len(merge_bot_prs.process_repository([found(1)])), 1)
 
 
 class GetPrTest(TestCase):
