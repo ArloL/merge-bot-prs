@@ -163,8 +163,9 @@ def get_pr(pr):
     result = json.loads(run_gh([
         "pr", "view", str(pr["number"]),
         "--repo", pr["repository"],
-        "--json", ("author,baseRefName,body,comments,headRefName,headRefOid,"
-                   "headRepositoryOwner,isCrossRepository,labels,mergeStateStatus,number,"
+        "--json", ("author,autoMergeRequest,baseRefName,body,comments,headRefName,"
+                   "headRefOid,headRepositoryOwner,id,isCrossRepository,labels,"
+                   "mergeStateStatus,number,"
                    "reviewDecision,state,statusCheckRollup"),
     ], label=pr["label"]))
     result["repository"] = pr["repository"]
@@ -580,6 +581,68 @@ def check_ci_status(pr):
     ci_running = bool(pending_checks(pr))
     ci_passing = all(check_passing(check) for check in checks)
     return ci_running, ci_passing
+
+
+def can_auto_merge(pr):
+    """True if GitHub is holding the PR back for something that can still pass.
+
+    Auto-merge waits for required checks only, so a pending commit status such
+    as renovate/stability-days would be merged past.
+    """
+    return (
+        is_open(pr)
+        and pr["mergeStateStatus"] == "BLOCKED"
+        and not is_currently_rebasing(pr)
+        and all(check_passing(check) or ("status" in check and check_pending(check))
+                for check in pr["statusCheckRollup"])
+    )
+
+
+# The refusals a push to the branch can cause. For any other, auto-merge may
+# have been enabled by hand precisely because the script refuses the PR.
+TAMPERED = ("foreign-commit", "unsigned-commit")
+
+
+def verify_and_disarm(pr):
+    """verify_pr, switching auto-merge off if someone pushed to the branch."""
+    refusal = verify_pr(pr)
+    if refusal in TAMPERED and pr["autoMergeRequest"]:
+        log(pr["label"], f"disabling auto-merge: {refusal}")
+        run_gh(["pr", "merge", str(pr["number"]), "--repo", pr["repository"],
+                "--disable-auto"], label=pr["label"])
+    return refusal
+
+
+# Not `gh pr merge --auto`: that merges on the spot when the PR is CLEAN or
+# UNSTABLE, where the mutation returns an error.
+ENABLE_AUTO_MERGE = """
+mutation($id: ID!, $head: GitObjectID!) {
+  enablePullRequestAutoMerge(input: {
+    pullRequestId: $id, expectedHeadOid: $head, mergeMethod: REBASE
+  }) { clientMutationId }
+}"""
+
+
+def enable_auto_merge(pr):
+    """Whether GitHub will now merge the PR on its own once it may.
+
+    Errors are swallowed: the script still drives the PR itself.
+    """
+    if not pr["autoMergeRequest"] and not can_auto_merge(pr):
+        return False
+    try:
+        if verify_and_disarm(pr):
+            return False
+        if pr["autoMergeRequest"]:
+            return True
+        run_gh(["api", "graphql", "-f", f"query={ENABLE_AUTO_MERGE}",
+                "-f", f"id={pr['id']}", "-f", f"head={pr['headRefOid']}"],
+               label=pr["label"])
+    except GhError as error:
+        log(pr["label"], f"auto-merge not enabled: {error}")
+        return False
+    log(pr["label"], f"auto-merge enabled for {pr['headRefOid'][:8]}")
+    return True
 
 
 JOB_URL = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
