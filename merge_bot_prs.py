@@ -504,11 +504,13 @@ def merge_pr(pr, poll_interval=15, max_attempts=20, debug=False):
             log(pr["label"], f"head moved away from {pr['headRefOid'][:8]} while "
                              f"merging, refusing")
             return "head-changed"
-        # Both errors mean GitHub is still evaluating async rules (e.g. code
+        # The first two mean GitHub is still evaluating async rules (e.g. code
         # scanning) that briefly reported the PR as CLEAN. Keep polling.
         retryable = (
             "Repository rule violations found" in result.stderr
             or "the base branch policy prohibits the merge" in result.stderr
+            # Auto-merge got there first; the retry finds the PR merged.
+            or "merge already in progress" in result.stderr.lower()
         )
         if not retryable:
             for message, outcome in MERGE_REFUSALS.items():
@@ -812,7 +814,13 @@ CI_TIMEOUT = 2 * 60 * 60
 
 
 def wait_for_ci(pr, poll_interval=15):
+    """The PR once its checks have finished, or once it is no longer open.
+
+    Enables auto-merge meanwhile, so the PR still merges if this run dies. Not
+    on the first poll: a new head may not have its stability-days status yet.
+    """
     waited = 0
+    tried_auto_merge = False
     while True:
         pr = get_pr(pr)
         if not is_open(pr):
@@ -821,6 +829,10 @@ def wait_for_ci(pr, poll_interval=15):
         pending = pending_checks(pr)
         if pending and waited >= CI_TIMEOUT:
             raise CiTimeout(f"still pending after {waited}s: {', '.join(sorted(pending))}")
+        if (pending and waited and not tried_auto_merge
+                and (pr["autoMergeRequest"] or can_auto_merge(pr))):
+            enable_auto_merge(pr)
+            tried_auto_merge = True
         if pending:
             log(pr["label"], f"CI still running, waiting {poll_interval}s "
                              f"(waited {waited}s, pending: {', '.join(sorted(pending))})...")
@@ -985,7 +997,7 @@ def process_pr(pr, debug=False):
             return "dirty-regenerating"
         if pr["mergeStateStatus"] not in {"CLEAN", "HAS_HOOKS"}:
             return f"not-mergeable-{pr['mergeStateStatus'].lower()}"
-        refusal = verify_pr(pr)
+        refusal = verify_and_disarm(pr)
         if refusal:
             return f"unsafe-{refusal}"
         outcome = merge_pr(pr, debug=debug)

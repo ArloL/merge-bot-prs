@@ -124,6 +124,63 @@ class EnableAutoMergeTest(TestCase):
                 failing.side_effect = None
 
 
+class WaitForCiTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.patch("time")
+        self.get_pr = self.patch("get_pr")
+        self.enable = self.patch("enable_auto_merge")
+
+    def test_enables_once_after_first_poll(self):
+        polls = [make_pr(poll=n) for n in range(3)]
+        done = make_pr(statusCheckRollup=[PASSED])
+        self.get_pr.side_effect = [*polls, done]
+        self.assertIs(merge_bot_prs.wait_for_ci(make_pr()), done)
+        self.enable.assert_called_once_with(polls[1])
+
+    def test_waits_until_eligible(self):
+        polls = [make_pr(), make_pr(mergeStateStatus="UNKNOWN"), make_pr(poll=3)]
+        self.get_pr.side_effect = [*polls, make_pr(statusCheckRollup=[PASSED])]
+        merge_bot_prs.wait_for_ci(make_pr())
+        self.enable.assert_called_once_with(polls[2])
+
+    def test_checks_pr_that_already_has_auto_merge(self):
+        polls = [make_pr(mergeStateStatus="UNKNOWN", autoMergeRequest={"enabledAt": "x"})
+                 for _ in range(2)]
+        self.get_pr.side_effect = [*polls, make_pr(statusCheckRollup=[PASSED])]
+        merge_bot_prs.wait_for_ci(make_pr())
+        self.enable.assert_called_once_with(polls[1])
+
+    def test_merged_by_github_while_waiting(self):
+        merged = make_pr(state="MERGED")
+        self.get_pr.side_effect = [make_pr(), merged]
+        self.assertIs(merge_bot_prs.wait_for_ci(make_pr()), merged)
+
+
+class MergePrTest(TestCase):
+    def test_merge_already_in_progress_is_retried(self):
+        self.patch("time")
+        run = self.patch("subprocess").run
+        run.side_effect = [
+            mock.Mock(returncode=1, stderr="GraphQL: Merge already in progress "
+                                           "(mergePullRequest)"),
+            mock.Mock(returncode=0, stderr=""),
+        ]
+        self.assertEqual(merge_bot_prs.merge_pr(make_pr()), "merged")
+
+
+class ProcessPrTest(TestCase):
+    def test_tampered_pr_loses_auto_merge(self):
+        pr = make_pr(mergeStateStatus="CLEAN", statusCheckRollup=[PASSED],
+                     autoMergeRequest={"enabledAt": "x"})
+        self.patch("get_pr", return_value=pr)
+        self.patch("changed_workflow_files", return_value=[])
+        self.patch("verify_pr", return_value="foreign-commit")
+        run_gh = self.patch("run_gh", return_value="")
+        self.assertEqual(merge_bot_prs.process_pr(pr), "unsafe-foreign-commit")
+        self.assertIn("--disable-auto", run_gh.call_args.args[0])
+
+
 class GetPrTest(TestCase):
     def test_requests_auto_merge_fields(self):
         run_gh = self.patch("run_gh", return_value="{}")
