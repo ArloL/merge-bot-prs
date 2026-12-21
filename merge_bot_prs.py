@@ -1016,10 +1016,31 @@ def process_pr(pr, debug=False):
     return outcome
 
 
+def split_by_coordination(prs):
+    """(uncoordinated, workflow): PRs that need no rebase before merging, and
+    those that do because they change workflow files."""
+    uncoordinated, workflow = [], []
+    for pr in prs:
+        try:
+            group = workflow if changed_workflow_files(pr) else uncoordinated
+        except GhError:
+            group = workflow
+        group.append(pr)
+    return uncoordinated, workflow
+
+
 def process_repository(prs, debug=False):
     """Returns [(label, outcome, seconds)] for every PR in this repository."""
     results = []
-    for pr in prs:
+    uncoordinated, workflow = split_by_coordination(prs)
+    # Workflow PRs must not merge together, so wait_for_ci enables those one at
+    # a time, once each has been rebased.
+    for pr in uncoordinated:
+        try:
+            enable_auto_merge(wait_for_known_merge_state(get_pr(pr)))
+        except GhError as error:
+            log(pr["label"], f"auto-merge not enabled: {error}")
+    for pr in uncoordinated + workflow:
         started = time.monotonic()
         try:
             outcome = process_pr(get_pr(pr), debug=debug)
