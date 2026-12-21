@@ -181,6 +181,14 @@ def head_sha(pr):
     ], label=pr["label"]).strip()
 
 
+def is_merged(pr):
+    """Whether the PR is merged, per REST for the same reason as head_sha."""
+    return run_gh([
+        "api", f"repos/{pr['repository']}/pulls/{pr['number']}",
+        "--jq", ".merged",
+    ], label=pr["label"], check=False).strip() == "true"
+
+
 def compare_counts(pr):
     """(ahead_by, behind_by) of the head against the base branch."""
     counts = run_gh([
@@ -509,10 +517,15 @@ def merge_pr(pr, poll_interval=15, max_attempts=20, debug=False):
         retryable = (
             "Repository rule violations found" in result.stderr
             or "the base branch policy prohibits the merge" in result.stderr
+            # Another PR merged under us. The head pin keeps a retry safe.
+            or "Base branch was modified" in result.stderr
             # Auto-merge got there first; the retry finds the PR merged.
             or "merge already in progress" in result.stderr.lower()
         )
         if not retryable:
+            if is_merged(pr):
+                log(pr["label"], "auto-merge got there first")
+                return "merged"
             for message, outcome in MERGE_REFUSALS.items():
                 if message in result.stderr:
                     log(pr["label"], f"{outcome}: {result.stderr.strip()}")
@@ -585,6 +598,11 @@ def check_ci_status(pr):
     return ci_running, ci_passing
 
 
+# (repository, number) of PRs this run enabled auto-merge on. Anything else
+# with auto-merge on may have been enabled by hand.
+_armed = set()
+
+
 def can_auto_merge(pr):
     """True if GitHub is holding the PR back for something that can still pass.
 
@@ -600,18 +618,33 @@ def can_auto_merge(pr):
     )
 
 
-# The refusals a push to the branch can cause. For any other, auto-merge may
+def disable_auto_merge(pr, reason):
+    log(pr["label"], f"disabling auto-merge: {reason}")
+    run_gh(["pr", "merge", str(pr["number"]), "--repo", pr["repository"],
+            "--disable-auto"], label=pr["label"])
+    _armed.discard((pr["repository"], pr["number"]))
+
+
+def disarm_if_ours(pr, reason):
+    """Switch auto-merge off, but only if this run switched it on."""
+    if (pr["repository"], pr["number"]) not in _armed:
+        return
+    try:
+        disable_auto_merge(pr, reason)
+    except GhError as error:
+        log(pr["label"], f"could not disable auto-merge: {error}")
+
+
+# What can go wrong after auto-merge was enabled. For any other refusal it may
 # have been enabled by hand precisely because the script refuses the PR.
-TAMPERED = ("foreign-commit", "unsigned-commit")
+DISARMING_REFUSALS = ("changes-requested", "foreign-commit", "unsigned-commit")
 
 
 def verify_and_disarm(pr):
-    """verify_pr, switching auto-merge off if someone pushed to the branch."""
+    """verify_pr, switching auto-merge off if someone pushed or objected."""
     refusal = verify_pr(pr)
-    if refusal in TAMPERED and pr["autoMergeRequest"]:
-        log(pr["label"], f"disabling auto-merge: {refusal}")
-        run_gh(["pr", "merge", str(pr["number"]), "--repo", pr["repository"],
-                "--disable-auto"], label=pr["label"])
+    if refusal in DISARMING_REFUSALS and pr["autoMergeRequest"]:
+        disable_auto_merge(pr, refusal)
     return refusal
 
 
@@ -643,6 +676,7 @@ def enable_auto_merge(pr):
     except GhError as error:
         log(pr["label"], f"auto-merge not enabled: {error}")
         return False
+    _armed.add((pr["repository"], pr["number"]))
     log(pr["label"], f"auto-merge enabled for {pr['headRefOid'][:8]}")
     return True
 
@@ -829,6 +863,9 @@ def wait_for_ci(pr, poll_interval=15):
         pending = pending_checks(pr)
         if pending and waited >= CI_TIMEOUT:
             raise CiTimeout(f"still pending after {waited}s: {', '.join(sorted(pending))}")
+        if any("status" not in check and check_pending(check)
+               for check in pr["statusCheckRollup"]):
+            disarm_if_ours(pr, "a commit status is pending")
         if (pending and waited and not tried_auto_merge
                 and (pr["autoMergeRequest"] or can_auto_merge(pr))):
             enable_auto_merge(pr)
@@ -920,6 +957,9 @@ def process_pr(pr, debug=False):
                          f"author={pr['author']['login']} "
                          f"labels={sorted(l['name'] for l in pr['labels'])} "
                          f"checks={len(pr['statusCheckRollup'])}")
+
+    if not is_open(pr):
+        return pr["state"].lower()
 
     if is_currently_rebasing(pr):
         log(pr["label"], "bot is rebasing, waiting...")
@@ -1023,10 +1063,19 @@ def split_by_coordination(prs):
     for pr in prs:
         try:
             group = workflow if changed_workflow_files(pr) else uncoordinated
-        except GhError:
+        except Exception as error:  # noqa: BLE001 - must not lose the tally
+            log(pr["label"], f"cannot tell what it changes, goes last: {error}")
             group = workflow
         group.append(pr)
     return uncoordinated, workflow
+
+
+def has_auto_merge(pr):
+    try:
+        return bool(get_pr(pr)["autoMergeRequest"])
+    except Exception as error:  # noqa: BLE001 - must not lose the tally
+        log(pr["label"], f"cannot read auto-merge state: {error}")
+        return False
 
 
 def process_repository(prs, debug=False):
@@ -1038,8 +1087,11 @@ def process_repository(prs, debug=False):
     for pr in uncoordinated:
         try:
             enable_auto_merge(wait_for_known_merge_state(get_pr(pr)))
-        except GhError as error:
+        except Exception as error:  # noqa: BLE001 - must not lose the tally
             log(pr["label"], f"auto-merge not enabled: {error}")
+    # One that a killed run left enabled would merge next to the one we rebase.
+    if len(workflow) > 1:
+        workflow.sort(key=has_auto_merge, reverse=True)
     for pr in uncoordinated + workflow:
         started = time.monotonic()
         try:
@@ -1054,6 +1106,8 @@ def process_repository(prs, debug=False):
             outcome = "error-unexpected"
             log(pr["label"], f"unexpected error:\n{traceback.format_exc().strip()}",
                 stream=sys.stderr)
+        if pr in workflow and outcome not in {"merged", "closed"}:
+            disarm_if_ours(pr, "the next workflow PR must not merge next to it")
         elapsed = round(time.monotonic() - started)
         log(pr["label"], f"outcome={outcome} in {elapsed}s")
         results.append((pr["label"], outcome, elapsed))
