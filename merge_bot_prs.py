@@ -996,7 +996,7 @@ def wait_for_ci(pr, poll_interval=15):
         return pr
 
 
-def rebase_when_behind(pr, debug=False, poll_interval=15):
+def rebase_when_behind(pr, debug=False):
     """The PR brought up to date with its base, or None if that did not happen.
 
     None is fail-closed on purpose: the caller still holds a PR whose rollup
@@ -1015,14 +1015,33 @@ def rebase_when_behind(pr, debug=False, poll_interval=15):
             pr = get_pr(pr)
             if not is_open(pr):
                 return pr
-        pr = bring_up_to_date(pr, behind, poll_interval)
+        pr = bring_up_to_date(pr, behind)
         if pr is None or not is_open(pr):
             return pr
         track_build(pr["repository"], pr["headRefOid"])
+        pr = wait_for_check_runs(pr)
+    if pr is None or not is_open(pr):
+        return pr
     return wait_for_ci(pr)
 
 
-def bring_up_to_date(pr, behind, poll_interval=15):
+def wait_for_check_runs(pr, poll_interval=15, max_attempts=20):
+    """The PR once its new head has a check run, or None if none appears.
+
+    Until GitHub registers the workflows the rollup is empty, or holds just
+    renovate's commit status, and either reads as "CI passed".
+    """
+    for _ in range(max_attempts):
+        pr = get_pr(pr)
+        if not is_open(pr) or any("status" in check for check in pr["statusCheckRollup"]):
+            return pr
+        time.sleep(poll_interval)
+    log(pr["label"], f"no check run on {pr['headRefOid'][:8]} after "
+                     f"{max_attempts * poll_interval}s")
+    return None
+
+
+def bring_up_to_date(pr, behind):
     """The PR with its new head, or None if the rebase stalled."""
     if is_dependabot(pr):
         # `@dependabot rebase` is useless here: dependabot only rebases when the
@@ -1033,11 +1052,6 @@ def bring_up_to_date(pr, behind, poll_interval=15):
         if fresh is None:
             return None
         pr = fresh
-        if not is_open(pr):
-            return pr
-        # The rollup for the new head is empty until GitHub registers the
-        # workflows, and an empty rollup reads as "CI passed".
-        time.sleep(poll_interval)
     else:
         if rebase_already_triggered(pr):
             log(pr["label"], f"behind by {behind}, rebase already requested, waiting")
