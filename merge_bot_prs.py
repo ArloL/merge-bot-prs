@@ -1323,6 +1323,7 @@ def process_repository(prs, debug=False):
     for pr in workflow:
         with mac_slot(pr) if macs else contextlib.nullcontext():
             results.append(process_workflow_pr(pr, debug))
+    results.extend(check_base_build(prs[0]["repository"], views))
     return results
 
 
@@ -1331,6 +1332,88 @@ def process_workflow_pr(pr, debug=False):
     if result[1] not in {"merged", "closed"}:
         disarm_if_ours(pr, "the next workflow PR must not merge next to it")
     return result
+
+
+BASE_POLL = 60
+# Per attempt. A queued Mac either starts or is lost well before this.
+BASE_TIMEOUT = 3 * 60 * 60
+
+
+def base_run_verdict(repository, run):
+    """"ok", "lost" if its only failures never got a runner, or "failed"."""
+    if run["conclusion"] in {"success", "neutral", "skipped"}:
+        return "ok"
+    if run["conclusion"] == "cancelled":
+        return "ok"  # by a person or a newer run; a lost job ends in `failure`
+    lost = False
+    for job in paginated(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100",
+                         f"[{repository}]", ".jobs[]"):
+        if job["conclusion"] in {"success", "skipped", "neutral"}:
+            continue
+        if job["conclusion"] == "cancelled" and not job["runner_name"] and not job["steps"]:
+            lost = True
+        elif not job["name"].endswith(REQUIRED_STATUS_CHECK_SUFFIX):
+            return "failed"
+    return "lost" if lost else "failed"
+
+
+def watch_base_build(repository, base):
+    """See the newest build on base through, re-running jobs that never got a
+    runner. Returns None if it is fine, else an outcome.
+
+    Only the newest: a merge supersedes the build before it, release included.
+    """
+    label = f"[{repository}@{base}]"
+    head, since = None, time.monotonic()
+    while True:
+        sha = run_gh(["api", f"repos/{repository}/commits/{base}", "--jq", ".sha"],
+                     label=label).strip()
+        if sha != head:
+            head, since = sha, time.monotonic()
+            log(label, f"watching the build of {sha[:8]}")
+        runs = paginated(f"repos/{repository}/actions/runs?head_sha={sha}&event=push"
+                         "&per_page=100", label, ".workflow_runs[]")
+        pending = [run["name"] for run in runs if run["status"] != "completed"]
+        done = [run for run in runs if run["status"] == "completed"]
+        verdicts = [(run, base_run_verdict(repository, run)) for run in done]
+        failed = [run["name"] for run, verdict in verdicts if verdict == "failed"]
+        if failed:
+            log(label, f"build failed: {', '.join(sorted(failed))}")
+            return "base-failed"
+        age = time.monotonic() - since
+        lost = [run for run, verdict in verdicts if verdict == "lost"]
+        for run in lost:
+            if run["run_attempt"] > LOST_JOB_RERUNS:
+                log(label, f"{run['name']} still loses jobs after {LOST_JOB_RERUNS} re-runs")
+                return "base-lost-jobs"
+            log(label, f"run {run['id']} lost a job before it got a runner, re-running")
+            run_gh(["run", "rerun", str(run["id"]), "--repo", repository, "--failed"],
+                   label=label)
+            since = time.monotonic()
+        # GitHub needs a moment to register a new commit's runs.
+        if not pending and not lost and age >= BUILD_MIN_AGE:
+            return None
+        if age >= BASE_TIMEOUT and not lost:
+            log(label, f"still pending after {round(age)}s: {', '.join(sorted(pending))}")
+            return "base-timeout"
+        time.sleep(BASE_POLL)
+
+
+def check_base_build(repository, views):
+    """[(label, outcome, seconds)] if the build on base needs a person, else []."""
+    base = next((view["baseRefName"] for view in views.values()), None)
+    if base is None:
+        return []
+    label = f"[{repository}@{base}]"
+    started = time.monotonic()
+    try:
+        outcome = watch_base_build(repository, base)
+    except Exception as error:  # noqa: BLE001 - must not lose the tally
+        log(label, f"cannot watch the build: {error}")
+        outcome = "base-unknown"
+    elapsed = round(time.monotonic() - started)
+    log(label, f"outcome={outcome or 'base-ok'} in {elapsed}s")
+    return [(label, outcome, elapsed)] if outcome else []
 
 
 def startable(prs, active):
@@ -1416,7 +1499,8 @@ def main():
 
     # The per-PR lines are interleaved across threads, so end with a flat
     # account of what happened to everything.
-    log("[run]", f"done: {len(results)} PRs in {rounds} round(s), "
+    prs = sum(not outcome.startswith("base-") for _, outcome, _ in results)
+    log("[run]", f"done: {prs} PRs in {rounds} round(s), "
                  f"{round(time.monotonic() - started)}s total")
     for outcome, count in Counter(o for _, o, _ in results).most_common():
         log("[run]", f"  {outcome}: {count}")
