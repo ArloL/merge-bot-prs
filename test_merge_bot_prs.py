@@ -517,12 +517,34 @@ class RebaseInSlotTest(TestCase):
         fresh = make_pr(headRefOid="b" * 40)
         self.patch("compare_counts", return_value=(1, 2))
         self.patch("bring_up_to_date", return_value=fresh)
+        self.patch("get_pr", return_value=fresh)
 
         def wait_for_ci(pr):
             self.assertEqual(list(self.builds), [("ArloL/x", "b" * 40)])
             return pr
         self.patch("wait_for_ci", side_effect=wait_for_ci)
         self.assertIs(merge_bot_prs.rebase_when_behind(make_pr()), fresh)
+
+    def test_new_head_without_check_runs_is_not_passed_ci(self):
+        self.patch("time")
+        status = {"context": "renovate/stability-days", "state": "SUCCESS"}
+        early = [make_pr(statusCheckRollup=[]), make_pr(statusCheckRollup=[status])]
+        registered = make_pr(statusCheckRollup=[status, RUNNING])
+        self.patch("compare_counts", return_value=(1, 2))
+        self.patch("bring_up_to_date", return_value=early[0])
+        self.patch("get_pr", side_effect=[*early, registered])
+        wait_for_ci = self.patch("wait_for_ci")
+        merge_bot_prs.rebase_when_behind(make_pr())
+        wait_for_ci.assert_called_once_with(registered)
+
+    def test_check_runs_that_never_appear_stall_the_rebase(self):
+        self.patch("time")
+        self.patch("compare_counts", return_value=(1, 2))
+        self.patch("bring_up_to_date", return_value=make_pr(statusCheckRollup=[]))
+        self.patch("get_pr", return_value=make_pr(statusCheckRollup=[]))
+        wait_for_ci = self.patch("wait_for_ci")
+        self.assertIsNone(merge_bot_prs.rebase_when_behind(make_pr()))
+        wait_for_ci.assert_not_called()
 
     def test_stalled_rebase_stays_none(self):
         self.patch("compare_counts", return_value=(1, 2))
