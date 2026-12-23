@@ -5,6 +5,7 @@ or renovate, and tries to do the right thing to merge them.
 """
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -21,6 +22,17 @@ from datetime import datetime
 # New bot PRs appear while a run is going -- a repo can hold a worker for hours
 # -- so the org is searched again on this interval rather than once per batch.
 SEARCH_INTERVAL = 300
+
+# Repos waiting for a Mac slot hold a thread, so the executor needs one per repo.
+MAX_REPOS = 32
+
+# Repos that wait on macOS runners at the same time. Queue more and GitHub
+# cancels the jobs before they ever get a runner.
+MAC_SLOTS = 3
+_mac_slots = threading.BoundedSemaphore(MAC_SLOTS)
+
+# Every merge elsewhere releases a version and replaces this repo's PRs.
+RUN_LAST = {"arlol/homebrew-tap"}
 
 # Repos are processed in parallel, so lines from different PRs interleave.
 # The timestamp is what makes the resulting log readable after the fact, and
@@ -590,6 +602,14 @@ def pending_checks(pr):
     return [check_name(c) for c in pr["statusCheckRollup"] if check_pending(c)]
 
 
+def broken_checks(pr):
+    """Names of check runs that really failed, as opposed to a lost job
+    (CANCELLED) or the aggregator that fails along with it."""
+    return [check_name(c) for c in pr["statusCheckRollup"]
+            if c.get("conclusion") == "FAILURE"
+            and not check_name(c).endswith(REQUIRED_STATUS_CHECK_SUFFIX)]
+
+
 def check_ci_status(pr):
     """Returns (ci_running, ci_passing) tuple."""
     checks = pr["statusCheckRollup"]
@@ -848,7 +868,8 @@ CI_TIMEOUT = 2 * 60 * 60
 
 
 def wait_for_ci(pr, poll_interval=15):
-    """The PR once its checks have finished, or once it is no longer open.
+    """The PR once its checks have finished or one has failed, or once it is
+    no longer open.
 
     Enables auto-merge meanwhile, so the PR still merges if this run dies. Not
     on the first poll: a new head may not have its stability-days status yet.
@@ -863,6 +884,12 @@ def wait_for_ci(pr, poll_interval=15):
         pending = pending_checks(pr)
         if pending and waited >= CI_TIMEOUT:
             raise CiTimeout(f"still pending after {waited}s: {', '.join(sorted(pending))}")
+        broken = broken_checks(pr)
+        if pending and broken:
+            # The rest can only confirm the failure, hours later if it is a Mac.
+            log(pr["label"], f"not waiting for {', '.join(sorted(pending))}: "
+                             f"{', '.join(sorted(broken))} failed")
+            return pr
         if any("status" not in check and check_pending(check)
                for check in pr["statusCheckRollup"]):
             disarm_if_ours(pr, "a commit status is pending")
@@ -1070,18 +1097,106 @@ def split_by_coordination(prs):
     return uncoordinated, workflow
 
 
-def has_auto_merge(pr):
-    try:
-        return bool(get_pr(pr)["autoMergeRequest"])
-    except Exception as error:  # noqa: BLE001 - must not lose the tally
-        log(pr["label"], f"cannot read auto-merge state: {error}")
+def view_prs(prs):
+    """{number: get_pr result} for planning; a PR that cannot be read is missing."""
+    views = {}
+    for pr in prs:
+        try:
+            views[pr["number"]] = get_pr(pr)
+        except Exception as error:  # noqa: BLE001 - must not lose the tally
+            log(pr["label"], f"cannot read it for planning: {error}")
+    return views
+
+
+def uses_macs(view):
+    return any("macos" in check_name(check) for check in view["statusCheckRollup"])
+
+
+def is_green(view):
+    return (is_open(view) and bool(view["statusCheckRollup"])
+            and check_ci_status(view) == (False, True))
+
+
+def is_ready(view):
+    """True if it can merge as it stands, without another CI run."""
+    if not is_green(view) or view["mergeStateStatus"] in {"DIRTY", "DRAFT"}:
         return False
+    try:
+        return not is_behind(view)
+    except Exception as error:  # noqa: BLE001 - must not lose the tally
+        log(view["label"], f"cannot tell whether it is behind: {error}")
+        return False
+
+
+VERSION_SERIES = re.compile(r"^(renovate/.+)-(\d+(?:\.\d+)?)\.x$")
+
+
+def superseded_numbers(views):
+    """PRs for which the repo has another one with a newer series of the same
+    dependency, going by renovate's branch names (`...-2611.x`, `...-2612.x`)."""
+    series = {}
+    for number, view in views.items():
+        match = VERSION_SERIES.match(view.get("headRefName") or "")
+        if match:
+            version = tuple(map(int, match[2].split(".")))
+            series.setdefault(match[1], []).append((version, number))
+    return {number for found in series.values()
+            for version, number in found if version < max(found)[0]}
+
+
+def process_and_log(pr, debug=False):
+    """(label, outcome, seconds); no exception escapes."""
+    started = time.monotonic()
+    try:
+        outcome = process_pr(get_pr(pr), debug=debug)
+    except CiTimeout as error:
+        outcome = "ci-timeout"
+        log(pr["label"], f"giving up on this PR: {error}")
+    except GhError as error:
+        outcome = "error-gh"
+        log(pr["label"], f"giving up on this PR: {error}")
+    except Exception:  # noqa: BLE001 - the point is that nothing escapes
+        outcome = "error-unexpected"
+        log(pr["label"], f"unexpected error:\n{traceback.format_exc().strip()}",
+            stream=sys.stderr)
+    elapsed = round(time.monotonic() - started)
+    log(pr["label"], f"outcome={outcome} in {elapsed}s")
+    return pr["label"], outcome, elapsed
+
+
+@contextlib.contextmanager
+def mac_slot(pr):
+    if not _mac_slots.acquire(blocking=False):
+        log(pr["label"], "waiting for a Mac slot")
+        _mac_slots.acquire()
+    try:
+        yield
+    finally:
+        _mac_slots.release()
 
 
 def process_repository(prs, debug=False):
     """Returns [(label, outcome, seconds)] for every PR in this repository."""
     results = []
+    views = view_prs(prs)
+    macs = any(uses_macs(view) for view in views.values())
+    superseded = superseded_numbers(views)
+    prs = sorted(prs, key=lambda pr: pr["number"] in superseded)
     uncoordinated, workflow = split_by_coordination(prs)
+
+    def armed(pr):
+        return bool(views.get(pr["number"], {}).get("autoMergeRequest"))
+
+    # One that a killed run left enabled would merge next to the one we pick.
+    workflow.sort(key=armed, reverse=True)
+    # Any other merge puts it behind and costs it a CI run.
+    ready = next((pr for pr in workflow
+                  if pr["number"] in views and pr["number"] not in superseded
+                  and is_ready(views[pr["number"]])), None)
+    if ready is not None and not any(armed(pr) for pr in workflow):
+        workflow.remove(ready)
+        results.append(process_workflow_pr(ready, debug))
+
     # Workflow PRs must not merge together, so wait_for_ci enables those one at
     # a time, once each has been rebased.
     for pr in uncoordinated:
@@ -1089,29 +1204,39 @@ def process_repository(prs, debug=False):
             enable_auto_merge(wait_for_known_merge_state(get_pr(pr)))
         except Exception as error:  # noqa: BLE001 - must not lose the tally
             log(pr["label"], f"auto-merge not enabled: {error}")
-    # One that a killed run left enabled would merge next to the one we rebase.
-    if len(workflow) > 1:
-        workflow.sort(key=has_auto_merge, reverse=True)
-    for pr in uncoordinated + workflow:
-        started = time.monotonic()
-        try:
-            outcome = process_pr(get_pr(pr), debug=debug)
-        except CiTimeout as error:
-            outcome = "ci-timeout"
-            log(pr["label"], f"giving up on this PR: {error}")
-        except GhError as error:
-            outcome = "error-gh"
-            log(pr["label"], f"giving up on this PR: {error}")
-        except Exception:  # noqa: BLE001 - the point is that nothing escapes
-            outcome = "error-unexpected"
-            log(pr["label"], f"unexpected error:\n{traceback.format_exc().strip()}",
-                stream=sys.stderr)
-        if pr in workflow and outcome not in {"merged", "closed"}:
-            disarm_if_ours(pr, "the next workflow PR must not merge next to it")
-        elapsed = round(time.monotonic() - started)
-        log(pr["label"], f"outcome={outcome} in {elapsed}s")
-        results.append((pr["label"], outcome, elapsed))
+    for pr in uncoordinated:
+        view = views.get(pr["number"])
+        needs_mac = macs and not (view and is_green(view))
+        with mac_slot(pr) if needs_mac else contextlib.nullcontext():
+            results.append(process_and_log(pr, debug))
+    for pr in workflow:
+        with mac_slot(pr) if macs else contextlib.nullcontext():
+            results.append(process_workflow_pr(pr, debug))
     return results
+
+
+def process_workflow_pr(pr, debug=False):
+    result = process_and_log(pr, debug)
+    if result[1] not in {"merged", "closed"}:
+        disarm_if_ours(pr, "the next workflow PR must not merge next to it")
+    return result
+
+
+def startable(prs, active):
+    """{repository: PRs} that may start now.
+
+    A repo already working keeps its new PRs until its worker finishes: PRs
+    within a repo must stay serial, since merging one puts the next behind.
+    """
+    by_repo = {}
+    for pr in prs:
+        if pr["repository"] not in active:
+            by_repo.setdefault(pr["repository"], []).append(pr)
+    last = {repo for repo in by_repo if repo.lower() in RUN_LAST}
+    if active or len(by_repo) > len(last):
+        for repo in last:
+            del by_repo[repo]
+    return by_repo
 
 
 def main():
@@ -1127,7 +1252,7 @@ def main():
     processed = set()
     results = []
     rounds = 0
-    with ThreadPoolExecutor() as executor:
+    with ThreadPoolExecutor(MAX_REPOS) as executor:
         futures = {}          # future -> repository it is working
         active = set()        # repositories with a worker in flight
         searched = float("-inf")
@@ -1152,13 +1277,7 @@ def main():
                 # trim from the tail instead of yielding nothing.
                 fresh = fresh[:max(0, args.count - len(processed))]
 
-            prs_by_repo = {}
-            for pr in fresh:
-                # PRs within a repo must stay serial -- merging one puts the
-                # next behind -- so a repo already working keeps its new PRs
-                # until its worker finishes and a later round picks them up.
-                if pr["repository"] not in active:
-                    prs_by_repo.setdefault(pr["repository"], []).append(pr)
+            prs_by_repo = startable(fresh, active)
 
             if prs_by_repo:
                 rounds += 1

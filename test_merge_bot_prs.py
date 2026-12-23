@@ -170,6 +170,20 @@ class WaitForCiTest(TestCase):
     def test_late_pending_status_leaves_hand_enabled_on(self):
         self.wait_with_pending_status().assert_not_called()
 
+    def test_real_failure_ends_the_wait_for_a_mac(self):
+        mac = {**RUNNING, "name": "macos"}
+        red = make_pr(statusCheckRollup=[mac, {**FAILED, "name": "linux"}])
+        self.get_pr.side_effect = [red]
+        self.assertIs(merge_bot_prs.wait_for_ci(make_pr()), red)
+
+    def test_lost_job_does_not_end_the_wait(self):
+        lost = {**FAILED, "name": "macos", "conclusion": "CANCELLED"}
+        collateral = {**FAILED, "name": "main.required-status-check"}
+        done = make_pr(statusCheckRollup=[PASSED])
+        self.get_pr.side_effect = [
+            make_pr(statusCheckRollup=[RUNNING, lost, collateral]), done]
+        self.assertIs(merge_bot_prs.wait_for_ci(make_pr()), done)
+
     def test_merged_by_github_while_waiting(self):
         merged = make_pr(state="MERGED")
         self.get_pr.side_effect = [make_pr(), merged]
@@ -271,10 +285,15 @@ class OrderTest(TestCase):
                                       ("process", 3), ("process", 1)])
 
     def test_error_while_enabling_keeps_the_tally(self):
-        self.get_pr.side_effect = [GhError("nope"), *(make_pr(number=n) for n in (3, 2, 3, 1))]
+        def get_pr(pr):
+            if pr["number"] == 2:
+                raise GhError("nope")
+            return make_pr(number=pr["number"])
+        self.get_pr.side_effect = get_pr
         results = merge_bot_prs.process_repository([found(1), found(2), found(3)])
         self.assertEqual([(label, outcome) for label, outcome, _ in results],
-                         [(f"[ArloL/x#{n}]", "merged") for n in (2, 3, 1)])
+                         [("[ArloL/x#2]", "error-gh"), ("[ArloL/x#3]", "merged"),
+                          ("[ArloL/x#1]", "merged")])
 
 
 class WorkflowPrTest(TestCase):
@@ -307,6 +326,99 @@ class WorkflowPrTest(TestCase):
         self.process.return_value = "merged"
         results = merge_bot_prs.process_repository([found(1), found(2)])
         self.assertEqual([label for label, _, _ in results], ["[ArloL/x#2]", "[ArloL/x#1]"])
+
+
+class PlanningTest(TestCase):
+    """Which PR goes when, and which of them wait for a Mac slot."""
+
+    def setUp(self):
+        super().setUp()
+        self.views = {}
+        self.behind = set()
+        self.workflow = {1, 2, 3}
+        self.patch("get_pr", side_effect=lambda pr: self.views[pr["number"]])
+        self.patch("changed_workflow_files",
+                   side_effect=lambda pr: ["w"] if pr["number"] in self.workflow else [])
+        self.patch("is_behind", side_effect=lambda pr: pr["number"] in self.behind)
+        self.patch("enable_auto_merge")
+        self.slots = self.patch("_mac_slots")
+        self.held = False
+        self.slots.acquire.side_effect = lambda **_: self.hold(True)
+        self.slots.release.side_effect = lambda: self.hold(False)
+        self.calls = []
+        self.patch("process_pr", side_effect=self.process)
+
+    def hold(self, held):
+        self.held = held
+        return True
+
+    def process(self, pr, debug=False):
+        self.calls.append((pr["number"], self.held))
+        return "merged"
+
+    def view(self, number, *checks, **overrides):
+        self.views[number] = make_pr(
+            number=number, statusCheckRollup=list(checks), **overrides)
+
+    def run_all(self):
+        merge_bot_prs.process_repository([found(n) for n in sorted(self.views)])
+        return self.calls
+
+    def test_ready_pr_goes_first_and_needs_no_slot(self):
+        lost = {"name": "macos", "status": "COMPLETED", "conclusion": "CANCELLED"}
+        self.view(1, lost)
+        self.view(2, PASSED)
+        self.view(3, PASSED)
+        self.behind = {2}
+        self.assertEqual(self.run_all(), [(3, False), (1, True), (2, True)])
+        self.assertFalse(self.held)
+
+    def test_ready_pr_does_not_overtake_an_armed_one(self):
+        self.view(1, PASSED)
+        self.view(2, RUNNING, autoMergeRequest=ENABLED)
+        self.assertEqual([number for number, _ in self.run_all()], [2, 1])
+
+    def test_repo_without_macs_takes_no_slot(self):
+        self.view(1, RUNNING)
+        self.assertEqual(self.run_all(), [(1, False)])
+
+    def test_green_pr_without_workflow_change_needs_no_slot(self):
+        self.workflow = set()
+        self.view(1, {**PASSED, "name": "macos"})
+        self.view(2, {**RUNNING, "name": "macos"})
+        self.assertEqual(self.run_all(), [(1, False), (2, True)])
+
+    def test_superseded_series_goes_last_even_if_ready(self):
+        self.view(1, PASSED, headRefName="renovate/a-2611.x")
+        self.view(2, RUNNING, headRefName="renovate/a-2612.x")
+        self.view(3, RUNNING, headRefName="renovate/b-2.x")
+        self.assertEqual([number for number, _ in self.run_all()], [2, 3, 1])
+
+    def test_slot_is_released_after_an_error(self):
+        self.patch("process_pr", side_effect=ValueError("boom"))
+        self.view(1, {**RUNNING, "name": "macos"})
+        self.run_all()
+        self.slots.release.assert_called_once()
+
+    def test_series_compare_as_numbers(self):
+        views = {n: {"headRefName": f"renovate/a-{v}.x"}
+                 for n, v in enumerate(("3.9", "3.10", "3.10"))}
+        self.assertEqual(merge_bot_prs.superseded_numbers(views), {0})
+
+
+class StartableTest(unittest.TestCase):
+    def repos(self, names, active=()):
+        prs = [{"number": 1, "repository": f"ArloL/{name}"} for name in names]
+        active = {f"ArloL/{name}" for name in active}
+        return {r.split("/")[1] for r in merge_bot_prs.startable(prs, active)}
+
+    def test_active_repo_is_not_topped_up(self):
+        self.assertEqual(self.repos(["a", "b"], active=["a"]), {"b"})
+
+    def test_tap_waits_for_everything_else(self):
+        self.assertEqual(self.repos(["a", "homebrew-tap"]), {"a"})
+        self.assertEqual(self.repos(["homebrew-tap"], active=["a"]), set())
+        self.assertEqual(self.repos(["homebrew-tap"]), {"homebrew-tap"})
 
 
 class UnexpectedErrorTest(TestCase):
