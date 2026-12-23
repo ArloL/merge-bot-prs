@@ -31,6 +31,18 @@ MAX_REPOS = 32
 MAC_SLOTS = 3
 _mac_slots = threading.BoundedSemaphore(MAC_SLOTS)
 
+# Builds we started, on a PR or on base, that may have Linux or Windows jobs
+# open at the same time. Each is 17-19 jobs.
+MAX_BUILDS = 3
+BUILD_POLL = 15
+# GitHub needs a moment to register a new commit's jobs.
+BUILD_MIN_AGE = 60
+# A build stuck for longer than this must not hold up the run.
+BUILD_MAX_AGE = 60 * 60
+_builds = {}  # (repository, sha), or a reservation object -> time started
+_builds_lock = threading.Lock()
+_builds_checked = float("-inf")
+
 # Every merge elsewhere releases a version and replaces this repo's PRs.
 RUN_LAST = {"arlol/homebrew-tap"}
 
@@ -115,14 +127,14 @@ def run_gh(args, label="", check=True, retries=3, backoff=2):
         return result.stdout
 
 
-def paginated(endpoint, label=""):
+def paginated(endpoint, label="", jq=".[]"):
     """Every element of a paginated array endpoint, as dicts.
 
     `--paginate` prints one JSON array per page, which json.loads cannot read,
     and `--slurp` (which would merge them) is rejected alongside `--jq`. Asking
     jq for `.[]` sidesteps both: one compact object per line, pages included.
     """
-    output = run_gh(["api", "--paginate", endpoint, "--jq", ".[]"], label=label)
+    output = run_gh(["api", "--paginate", endpoint, "--jq", jq], label=label)
     return [json.loads(line) for line in output.splitlines() if line]
 
 
@@ -859,6 +871,82 @@ def wait_for_clean(pr, debug=False, poll_interval=15, max_attempts=20):
     return pr
 
 
+def is_mac_check(name):
+    # `desktop` is breezy's second macOS job.
+    return "macos" in name or name == "desktop"
+
+
+def has_open_jobs(build):
+    """Whether the build still has jobs waiting or running, Macs aside."""
+    repository, sha = build
+    checks = paginated(f"repos/{repository}/commits/{sha}/check-runs?per_page=100",
+                       f"[{repository}]", ".check_runs[]")
+    return any(check["status"] != "completed" and not is_mac_check(check["name"])
+               for check in checks)
+
+
+def drop_finished_builds():
+    """Forget builds that no longer need our restraint. Hold _builds_lock."""
+    global _builds_checked
+    now = time.monotonic()
+    if now - _builds_checked < BUILD_POLL:
+        return  # every waiting repo asks, one answer serves them all
+    _builds_checked = now
+    for build, started in list(_builds.items()):
+        age = now - started
+        if age < BUILD_MIN_AGE:
+            continue
+        try:
+            is_open_build = not isinstance(build, tuple) or has_open_jobs(build)
+        except GhError as error:
+            log("[builds]", f"cannot check {build}, still counting it: {error}")
+            is_open_build = True
+        if age >= BUILD_MAX_AGE or not is_open_build:
+            del _builds[build]
+
+
+def track_build(repository, sha):
+    with _builds_lock:
+        _builds.setdefault((repository, sha), time.monotonic())
+
+
+def track_base_build(pr):
+    """Count the build that merging this PR started on its base branch."""
+    try:
+        sha = run_gh(["api", f"repos/{pr['repository']}/pulls/{pr['number']}",
+                      "--jq", ".merge_commit_sha"], label=pr["label"]).strip()
+    except GhError as error:
+        log(pr["label"], f"cannot count its build on base: {error}")
+        return
+    track_build(pr["repository"], sha)
+
+
+@contextlib.contextmanager
+def build_slot(pr):
+    """Reserve room for one more build; yields whether that took waiting.
+
+    Track the build before leaving, the reservation ends there.
+    """
+    reservation = object()
+    waited = False
+    while True:
+        with _builds_lock:
+            if len(_builds) >= MAX_BUILDS:
+                drop_finished_builds()
+            if len(_builds) < MAX_BUILDS:
+                _builds[reservation] = time.monotonic()
+                break
+        if not waited:
+            log(pr["label"], f"waiting until fewer than {MAX_BUILDS} builds are open")
+        waited = True
+        time.sleep(BUILD_POLL)
+    try:
+        yield waited
+    finally:
+        with _builds_lock:
+            _builds.pop(reservation, None)
+
+
 class CiTimeout(Exception):
     """CI did not finish within CI_TIMEOUT; the PR's outcome is ci-timeout."""
 
@@ -922,6 +1010,20 @@ def rebase_when_behind(pr, debug=False, poll_interval=15):
     if not behind:
         return pr
 
+    with build_slot(pr) as waited:
+        if waited:
+            pr = get_pr(pr)
+            if not is_open(pr):
+                return pr
+        pr = bring_up_to_date(pr, behind, poll_interval)
+        if pr is None or not is_open(pr):
+            return pr
+        track_build(pr["repository"], pr["headRefOid"])
+    return wait_for_ci(pr)
+
+
+def bring_up_to_date(pr, behind, poll_interval=15):
+    """The PR with its new head, or None if the rebase stalled."""
     if is_dependabot(pr):
         # `@dependabot rebase` is useless here: dependabot only rebases when the
         # files it manages would change, so a PR sitting behind on unrelated
@@ -944,10 +1046,7 @@ def rebase_when_behind(pr, debug=False, poll_interval=15):
             log(pr["label"], f"behind by {behind}, requested rebase via rebase-check box")
 
         pr = wait_for_rebase(pr)
-        if not is_open(pr):
-            return pr
-
-    return wait_for_ci(pr)
+    return pr
 
 
 def refresh_stale_merge_ref(pr, debug=False):
@@ -1064,10 +1163,20 @@ def process_pr(pr, debug=False):
             return "dirty-regenerating"
         if pr["mergeStateStatus"] not in {"CLEAN", "HAS_HOOKS"}:
             return f"not-mergeable-{pr['mergeStateStatus'].lower()}"
-        refusal = verify_and_disarm(pr)
-        if refusal:
-            return f"unsafe-{refusal}"
-        outcome = merge_pr(pr, debug=debug)
+        with build_slot(pr) as waited:
+            if waited:
+                fresh = get_pr(pr)
+                if not is_open(fresh):
+                    return fresh["state"].lower()
+                if fresh["headRefOid"] != pr["headRefOid"]:
+                    return "head-changed"
+                pr = fresh
+            refusal = verify_and_disarm(pr)
+            if refusal:
+                return f"unsafe-{refusal}"
+            outcome = merge_pr(pr, debug=debug)
+            if outcome == "merged":
+                track_base_build(pr)
         if outcome == "not-rebasable" and request_branch_regeneration(pr):
             # Otherwise this PR is refused identically on every future run while
             # falling further behind -- the worst thing to accumulate unsupervised.
@@ -1109,7 +1218,7 @@ def view_prs(prs):
 
 
 def uses_macs(view):
-    return any("macos" in check_name(check) for check in view["statusCheckRollup"])
+    return any(is_mac_check(check_name(check)) for check in view["statusCheckRollup"])
 
 
 def is_green(view):
@@ -1159,6 +1268,8 @@ def process_and_log(pr, debug=False):
         outcome = "error-unexpected"
         log(pr["label"], f"unexpected error:\n{traceback.format_exc().strip()}",
             stream=sys.stderr)
+    if outcome == "merged":
+        track_base_build(pr)  # again, because GitHub may have merged it itself
     elapsed = round(time.monotonic() - started)
     log(pr["label"], f"outcome={outcome} in {elapsed}s")
     return pr["label"], outcome, elapsed
