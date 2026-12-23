@@ -26,8 +26,8 @@ SEARCH_INTERVAL = 300
 # Repos waiting for a Mac slot hold a thread, so the executor needs one per repo.
 MAX_REPOS = 32
 
-# Repos that wait on macOS runners at the same time. Queue more and GitHub
-# cancels the jobs before they ever get a runner.
+# Repos that wait on macOS runners at the same time. GitHub cancels jobs it
+# finds no runner for, so queueing more only loses more.
 MAC_SLOTS = 3
 _mac_slots = threading.BoundedSemaphore(MAC_SLOTS)
 
