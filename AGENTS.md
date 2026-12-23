@@ -37,12 +37,13 @@ When a fix to `merge_bot_prs.py` lands mid-run, `pkill -f merge_bot_prs.py` and 
 
 1. Searches for all open PRs authored by `app/dependabot` or `app/renovate` across the org (up to 1000 each).
 2. Groups PRs by repository, then processes each repo in parallel using a thread pool. The search repeats every `SEARCH_INTERVAL` (300s) for as long as the run lasts, so PRs opened mid-run are picked up without waiting for anything else to finish.
-3. Within each repo, PRs that change no workflow file go first (`split_by_coordination`). Auto-merge is enabled on every eligible one, then all PRs are processed serially, workflow PRs last.
+3. Within each repo, one workflow PR that is green and up to date goes first (`is_ready`). PRs that change no workflow file follow (`split_by_coordination`), with auto-merge enabled on every eligible one, then the other workflow PRs. All are processed serially.
+4. At most `MAC_SLOTS` repos wait on macOS runners at a time, and `RUN_LAST` repos start once no other repo is active.
 
 Per-PR logic (`process_pr`):
 - If `mergeStateStatus` is `DIRTY`, ask the bot to regenerate the branch (`dirty-regenerating`); skip if `DRAFT`.
 - If the PR changes a file in `.github/workflows/` and is behind the base branch, bring the branch up to date (see below — dependabot is rebased directly, renovate is asked to rebase itself).
-- Wait for all CI checks to complete, for at most `CI_TIMEOUT` (2h), enabling auto-merge from the second poll on so the PR still merges if the run dies.
+- Wait for all CI checks to complete or one to fail, for at most `CI_TIMEOUT` (2h), enabling auto-merge from the second poll on so the PR still merges if the run dies.
 - If CI failed only because jobs never got a runner, re-run them (`retry_lost_jobs`, at most twice).
 - If CI failed, attempt a rebase (in case the failure was due to being out of date) and re-check.
 - If CI passed, wait for `mergeStateStatus` to become `CLEAN` or `HAS_HOOKS` (handles rulesets like code scanning that finish after CI). If code scanning blocks while the branch is behind base, its merge ref is stale and no amount of waiting helps — the branch is refreshed instead (see below).
@@ -67,6 +68,11 @@ Useful detail that is on by default: the failing check names behind `ci_passing=
 - **`mergeStateStatus` is checked before merging** — not just CI. GitHub rulesets (e.g. required code scanning) can keep a PR `BLOCKED` even after all CI checks pass. The `wait_for_clean` function polls until the status is mergeable.
 - **Whether to rebase first is decided by changed files, not labels** (`changed_workflow_files`). Renovate labels by manager, so version pins in workflows (`customManagers:githubActionsVersions`) get `regex`, not `github-actions`. On 2026-12-20 rss-to-mail#546 and #548 skipped the rebase that way and four PRs merged in 40s. By the time their `version` jobs ran, `main` had newer workflow files, and GitHub refused three of the tag pushes: `GITHUB_TOKEN` lacks the `workflows` permission. The rebase only spaces merges out by one CI run; nothing waits for the `version` job on `main`.
 - **Only one workflow PR per repo may have auto-merge at a time**, enabled by `wait_for_ci` after its rebase. Enabling them all lets GitHub merge them together, which is the refused tag push above. For the same reason one that ends unmerged is disarmed, and one a killed run left enabled goes first.
+- **macOS runners are the bottleneck, so the script rations them** (`MAC_SLOTS`). On 2026-12-23, 29 bot PRs were red only because their macOS job was cancelled after 18-105 minutes in the queue; the three checked had never got a runner. Processing every repo at once is what fills the queue. 3 is a guess that leaves room for the builds on `main`, not a measured optimum. A repo counts as using Macs if a check name contains `macos`.
+- **A ready workflow PR merges before anything else in its repo** (`is_ready`). Any other merge puts it behind and costs it another CI run. On 2026-12-23 this merged one PR in each of 10 Mac repos within 35s. It yields to a PR that already has auto-merge, because the two could merge together.
+- **A real failure ends the wait for CI** (`broken_checks`). A Mac still queued can only confirm it. Cancelled jobs, `*.required-status-check` aggregators and commit statuses do not count, or a lost job would end the wait for its own re-run.
+- **Superseded versions go last, they are not skipped** (`superseded_numbers`). Once `...-2612.x` merges, renovate closes `...-2611.x` itself. Skipping would be wrong for majors: `typescript-6.x` must still merge when `typescript-7.x` fails.
+- **`homebrew-tap` runs last** (`RUN_LAST`). Each merge in a formula's repo releases a version, which replaces the tap's PR and wastes its macOS run.
 - **Enable auto-merge with the `enablePullRequestAutoMerge` mutation, not `gh pr merge --auto`.** `gh` merges on the spot when the PR is `CLEAN` or `UNSTABLE`; the mutation returns an error instead.
 - **Auto-merge only waits for required checks** (`can_auto_merge`). A pending commit status such as `renovate/stability-days` is not required and would be merged past, so it keeps auto-merge off. `BLOCKED` is demanded because a repo without required checks (`nvd-cves`) never reports it, and there auto-merge would wait for nothing. A status that turns pending later switches it off again; an optional check run that fails later does not.
 - **`_armed` holds the PRs this run enabled auto-merge on.** `disarm_if_ours` touches only those, because the user enables it by hand too.

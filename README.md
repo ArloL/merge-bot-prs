@@ -13,7 +13,7 @@ uv run merge_bot_prs.py
 
 1. Get all non-archived repositories in the `arlol` GitHub organization.
 2. For each repository (in parallel), fetches all open pull requests authored by `app/dependabot` or `app/renovate`.
-3. In each repository, takes the PRs that change no file in `.github/workflows/` first and enables GitHub's auto-merge on those still waiting for required checks, so they merge even if the script stops.
+3. In each repository, first merges one PR that changes a file in `.github/workflows/` but is green and up to date. Then takes the PRs that change no such file and enables GitHub's auto-merge on those still waiting for required checks, so they merge even if the script stops.
 4. For each PR (serially per repo, the ones changing workflow files last):
    - If a rebase is already in progress (dependabot body text or renovate's rebase checkbox is checked), waits until the rebase finishes and the PR is up to date.
    - If the PR changes a file in `.github/workflows/` and is behind the base branch:
@@ -21,7 +21,7 @@ uv run merge_bot_prs.py
      - For renovate: checks the rebase checkbox in the PR body (unless already checked, in which case just waits).
      - Polls every 15 seconds until the PR is no longer rebasing and is up to date.
    - Once the PR is up to date, checks CI status:
-     - If CI is still running, enables auto-merge and polls every 15 seconds until all checks complete.
+     - If CI is still running, enables auto-merge and polls every 15 seconds until all checks complete or one fails. At most 3 repositories wait on macOS runners at a time, and `homebrew-tap` goes last.
      - If CI failed, skips the PR.
    - Before merging, checks that the PR really is the bot's work: every commit authored by the bot and signed by GitHub, the branch not a fork, no workflow file changed beyond its `uses:` lines, and at least one status check actually ran. Anything else is skipped and reported rather than merged.
    - Merges with rebase strategy, pinned to the exact commit that was verified.
