@@ -36,6 +36,7 @@ class TestCase(unittest.TestCase):
         self.armed = self.patch("_armed", new=set())
         self.builds = self.patch("_builds", new={})
         self.track_base_build = self.patch("track_base_build")
+        self.watch_base_build = self.patch("watch_base_build", return_value=None)
 
     def patch(self, name, **kwargs):
         patcher = mock.patch.object(merge_bot_prs, name, **kwargs)
@@ -528,6 +529,98 @@ class RebaseInSlotTest(TestCase):
         self.patch("bring_up_to_date", return_value=None)
         self.assertIsNone(merge_bot_prs.rebase_when_behind(make_pr()))
         self.assertEqual(self.builds, {})
+
+
+WATCH_BASE_BUILD = merge_bot_prs.watch_base_build
+MAC_LOST = {"name": "macos", "conclusion": "cancelled", "runner_name": "", "steps": []}
+AGGREGATOR = {"name": "main.required-status-check", "conclusion": "failure",
+              "runner_name": "r", "steps": [{}]}
+
+
+class BaseBuildTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.now = 0
+        time = self.patch("time")
+        time.monotonic.side_effect = lambda: self.now
+        time.sleep.side_effect = self.sleep
+        self.heads = ["a"]
+        self.runs = {}        # sha -> run states, one per poll, the last one stays
+        self.jobs = [MAC_LOST, AGGREGATOR]
+        self.patch("paginated", side_effect=self.paginated)
+        self.run_gh = self.patch("run_gh", side_effect=self.gh)
+        self.reruns = 0
+
+    def sleep(self, seconds):
+        self.now += seconds
+        for queue in (self.heads, *self.runs.values()):
+            if len(queue) > 1:
+                queue.pop(0)
+
+    def gh(self, args, **_):
+        if args[:2] == ["run", "rerun"]:
+            self.reruns += 1
+        return self.heads[0]
+
+    def paginated(self, endpoint, label="", jq=".[]"):
+        if "/jobs" in endpoint:
+            return self.jobs
+        sha = endpoint.split("head_sha=")[1][0]
+        return self.runs[sha][0]
+
+    def run_state(self, conclusion=None, attempt=1):
+        return [{"id": 1, "name": "Main", "run_attempt": attempt, "conclusion": conclusion,
+                 "status": "completed" if conclusion else "queued"}]
+
+    def watch(self):
+        return WATCH_BASE_BUILD("ArloL/x", "main")
+
+    def test_green_build(self):
+        self.runs["a"] = [self.run_state(), self.run_state("success")]
+        self.assertIsNone(self.watch())
+        self.assertEqual(self.reruns, 0)
+
+    def test_lost_job_is_rerun(self):
+        self.runs["a"] = [self.run_state("failure"), self.run_state(attempt=2),
+                          self.run_state("success", 2)]
+        self.assertIsNone(self.watch())
+        self.assertEqual(self.reruns, 1)
+
+    def test_gives_up_after_the_last_rerun(self):
+        self.runs["a"] = [self.run_state("failure", 3)]
+        self.assertEqual(self.watch(), "base-lost-jobs")
+        self.assertEqual(self.reruns, 0)
+
+    def test_real_failure_is_not_rerun(self):
+        self.jobs = [MAC_LOST, {**AGGREGATOR, "name": "deploy"}]
+        self.runs["a"] = [self.run_state("failure")]
+        self.assertEqual(self.watch(), "base-failed")
+        self.assertEqual(self.reruns, 0)
+
+    def test_run_cancelled_by_a_person_is_left_alone(self):
+        self.runs["a"] = [self.run_state("cancelled")]
+        self.assertIsNone(self.watch())
+        self.assertEqual(self.reruns, 0)
+
+    def test_superseded_build_is_not_rerun(self):
+        self.heads = ["a", "b"]
+        self.runs = {"a": [self.run_state(), self.run_state("failure")],
+                     "b": [self.run_state("success")]}
+        self.assertIsNone(self.watch())
+        self.assertEqual(self.reruns, 0)
+
+    def test_stuck_build_times_out(self):
+        self.runs["a"] = [self.run_state()]
+        self.assertEqual(self.watch(), "base-timeout")
+
+    def test_outcome_joins_the_tally_and_errors_do_not_escape(self):
+        views = {1: make_pr()}
+        for effect, expected in ((["base-failed"], "base-failed"),
+                                 (GhError("nope"), "base-unknown")):
+            with self.subTest(expected):
+                self.watch_base_build.side_effect = effect
+                [(label, outcome, _)] = merge_bot_prs.check_base_build("ArloL/x", views)
+                self.assertEqual((label, outcome), ("[ArloL/x@main]", expected))
 
 
 class StartableTest(unittest.TestCase):
