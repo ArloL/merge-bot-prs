@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 from unittest import mock
 
@@ -33,6 +34,8 @@ class TestCase(unittest.TestCase):
     def setUp(self):
         self.patch("log")
         self.armed = self.patch("_armed", new=set())
+        self.builds = self.patch("_builds", new={})
+        self.track_base_build = self.patch("track_base_build")
 
     def patch(self, name, **kwargs):
         patcher = mock.patch.object(merge_bot_prs, name, **kwargs)
@@ -404,6 +407,127 @@ class PlanningTest(TestCase):
         views = {n: {"headRefName": f"renovate/a-{v}.x"}
                  for n, v in enumerate(("3.9", "3.10", "3.10"))}
         self.assertEqual(merge_bot_prs.superseded_numbers(views), {0})
+
+
+class BuildSlotTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.patch("_builds_checked", new=float("-inf"))
+        self.time = self.patch("time")
+        self.now = 10000
+        self.time.monotonic.side_effect = lambda: self.now
+        self.time.sleep.side_effect = self.sleep
+        self.open = {"a", "b", "c"}
+        self.has_open_jobs = self.patch(
+            "has_open_jobs", side_effect=lambda build: build[1] in self.open)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.now >= 10300:
+            self.open.discard("b")
+
+    def fill(self, age=120):
+        for sha in ("a", "b", "c"):
+            self.builds["ArloL/x", sha] = self.now - age
+
+    def test_free_slot_is_taken_at_once(self):
+        with merge_bot_prs.build_slot(make_pr()) as waited:
+            self.assertFalse(waited)
+            self.assertEqual(len(self.builds), 1)
+        self.assertEqual(self.builds, {})
+
+    def test_waits_until_a_build_finishes(self):
+        self.fill()
+        with merge_bot_prs.build_slot(make_pr()) as waited:
+            self.assertTrue(waited)
+            self.assertGreaterEqual(self.now, 10300)
+            self.assertNotIn(("ArloL/x", "b"), self.builds)
+
+    def test_build_without_jobs_yet_counts(self):
+        self.open = set()
+        self.fill(age=0)
+        with merge_bot_prs.build_slot(make_pr()):
+            self.assertGreaterEqual(self.now, 10000 + merge_bot_prs.BUILD_MIN_AGE)
+
+    def test_stuck_build_is_dropped(self):
+        self.fill(age=merge_bot_prs.BUILD_MAX_AGE)
+        with merge_bot_prs.build_slot(make_pr()) as waited:
+            self.assertFalse(waited)
+
+    def test_unreadable_build_still_counts(self):
+        self.fill()
+        self.has_open_jobs.side_effect = GhError("nope")
+        merge_bot_prs.drop_finished_builds()
+        self.assertEqual(len(self.builds), 3)
+
+    def test_slot_is_freed_after_an_error(self):
+        with self.assertRaises(ValueError), merge_bot_prs.build_slot(make_pr()):
+            raise ValueError("boom")
+        self.assertEqual(self.builds, {})
+
+
+class OpenJobsTest(TestCase):
+    def check(self, expected, *checks):
+        self.patch("paginated", return_value=[
+            {"name": name, "status": status} for name, status in checks])
+        self.assertIs(merge_bot_prs.has_open_jobs(("ArloL/x", "a")), expected)
+
+    def test_macs_do_not_count(self):
+        self.check(False, ("linux", "completed"), ("macos", "queued"),
+                   ("test-bot (macos-26)", "queued"), ("desktop", "in_progress"))
+
+    def test_queued_linux_job_counts(self):
+        self.check(True, ("linux", "queued"), ("macos", "completed"))
+
+
+class MergeInSlotTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.pr = make_pr(mergeStateStatus="CLEAN", statusCheckRollup=[PASSED])
+        self.patch("changed_workflow_files", return_value=[])
+        self.patch("wait_for_clean", return_value=self.pr)
+        self.verify = self.patch("verify_pr", return_value=None)
+        self.merge = self.patch("merge_pr", side_effect=self.merge_pr)
+        self.waited = False
+        self.patch("build_slot", side_effect=lambda pr: contextlib.nullcontext(self.waited))
+
+    def merge_pr(self, pr, debug=False):
+        return "merged"
+
+    def test_merge_is_tracked(self):
+        self.assertEqual(merge_bot_prs.process_pr(self.pr), "merged")
+        self.track_base_build.assert_called_once_with(self.pr)
+
+    def test_new_head_after_waiting_is_not_merged(self):
+        self.waited = True
+        self.patch("get_pr", return_value={**self.pr, "headRefOid": "b" * 40})
+        self.assertEqual(merge_bot_prs.process_pr(self.pr), "head-changed")
+        self.merge.assert_not_called()
+
+    def test_merged_by_github_while_waiting_for_a_slot(self):
+        self.waited = True
+        self.patch("get_pr", return_value={**self.pr, "state": "MERGED"})
+        self.assertEqual(merge_bot_prs.process_pr(self.pr), "merged")
+        self.merge.assert_not_called()
+
+
+class RebaseInSlotTest(TestCase):
+    def test_new_head_is_tracked_before_waiting_for_ci(self):
+        fresh = make_pr(headRefOid="b" * 40)
+        self.patch("compare_counts", return_value=(1, 2))
+        self.patch("bring_up_to_date", return_value=fresh)
+
+        def wait_for_ci(pr):
+            self.assertEqual(list(self.builds), [("ArloL/x", "b" * 40)])
+            return pr
+        self.patch("wait_for_ci", side_effect=wait_for_ci)
+        self.assertIs(merge_bot_prs.rebase_when_behind(make_pr()), fresh)
+
+    def test_stalled_rebase_stays_none(self):
+        self.patch("compare_counts", return_value=(1, 2))
+        self.patch("bring_up_to_date", return_value=None)
+        self.assertIsNone(merge_bot_prs.rebase_when_behind(make_pr()))
+        self.assertEqual(self.builds, {})
 
 
 class StartableTest(unittest.TestCase):
