@@ -69,6 +69,7 @@ Useful detail that is on by default: the failing check names behind `ci_passing=
 - **Whether to rebase first is decided by changed files, not labels** (`changed_workflow_files`). Renovate labels by manager, so version pins in workflows (`customManagers:githubActionsVersions`) get `regex`, not `github-actions`. On 2026-12-20 rss-to-mail#546 and #548 skipped the rebase that way and four PRs merged in 40s. By the time their `version` jobs ran, `main` had newer workflow files, and GitHub refused three of the tag pushes: `GITHUB_TOKEN` lacks the `workflows` permission. The rebase only spaces merges out by one CI run; nothing waits for the `version` job on `main`.
 - **Only repos with a tag get that rebase** (`pushes_tags`). Without a tag push there is nothing for GitHub to refuse; on 2026-12-24 that was 30 of 51 repos. Do not check for releases (a tag can exist without one) or search workflows for `calver-tag-action` (that repo calls itself as `$/`). A new repo is unprotected until its first tag. "Workflow PR" below means one in a repo with tags.
 - **Only one workflow PR per repo may have auto-merge at a time**, enabled by `wait_for_ci` after its rebase. Enabling them all lets GitHub merge them together, which is the refused tag push above. For the same reason one that ends unmerged is disarmed, and one a killed run left enabled goes first.
+- **A merged PR's notification is cleared right after the merge** (`clear_notification`), not at the end, because runs are often killed first. The merge updates the notification 1-2s later (7 of 7 on 2026-12-24), which would bring one cleared too early back, so it waits for `updated_at` to reach `merged_at`, at most 15s. Nothing here changes the PR's outcome.
 - **macOS runners are the bottleneck, so the script rations them** (`MAC_SLOTS`). On 2026-12-23, 29 bot PRs were red only because their macOS job was cancelled after 18-105 minutes in the queue; the three checked had never got a runner. The cause is GitHub's arm64 capacity, going by the annotation on a lost job: that day 15 of our jobs were queued, none was running, and none had finished for 27 minutes. So the limit does not get anyone a Mac sooner, it only keeps the script from queueing more that may be lost. 3 is a guess. A repo counts as using Macs if a check matches `is_mac_check`.
 - **At most `MAX_BUILDS` builds that the script started may have non-Mac jobs open** (`build_slot`), before every merge and every rebase. On 2026-12-23, 18 merges in 35s started 17-19 jobs each on the base branches; a 29-second Linux job on `template-maven` then started 27 minutes after its merge, and the user's own PRs queued behind it. It saves no total time. 3 is a guess. Macs are left out, because `MAC_SLOTS` covers them and they can take hours.
 - **Not every build is counted:** GitHub can auto-merge without asking for a slot (the build on base is counted afterwards), and `retry_lost_jobs` and branch regeneration take none.
@@ -144,7 +145,10 @@ Useful detail that is on by default: the failing check names behind `ci_passing=
 `clear_bot_notifications.py` empties the GitHub notification inbox of things
 that never need a human: releases from the org's own repos, and dependabot or
 renovate PRs that have already been merged. It imports `run_gh`, `log`,
-`paginated` and `GhError` from `merge_bot_prs.py`.
+`paginated`, `mark_done` and `GhError` from `merge_bot_prs.py`.
+
+`merge_bot_prs.py` clears the PRs it merges itself. This script is for the
+rest: releases, PRs merged by someone else, and other orgs.
 
 ```
 uv run clear_bot_notifications.py             # every notification (the normal run)

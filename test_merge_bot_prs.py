@@ -38,6 +38,7 @@ class TestCase(unittest.TestCase):
         self.track_base_build = self.patch("track_base_build")
         self.watch_base_build = self.patch("watch_base_build", return_value=None)
         self.pushes_tags = self.patch("pushes_tags", return_value=True)
+        self.clear_notification = self.patch("clear_notification")
 
     def patch(self, name, **kwargs):
         patcher = mock.patch.object(merge_bot_prs, name, **kwargs)
@@ -244,6 +245,67 @@ class ProcessPrTest(TestCase):
         run_gh = self.patch("run_gh", return_value="")
         self.assertEqual(merge_bot_prs.process_pr(pr), "unsafe-foreign-commit")
         self.assertIn("--disable-auto", run_gh.call_args.args[0])
+
+
+class ClearNotificationTest(unittest.TestCase):
+    MERGED = "2026-12-24T09:40:00Z"
+    BEFORE = "2026-12-24T08:00:00Z"
+    AFTER = "2026-12-24T09:40:01Z"
+
+    def setUp(self):
+        for name in ("log", "run_gh", "paginated", "mark_done"):
+            patcher = mock.patch.object(merge_bot_prs, name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(merge_bot_prs.time, "sleep")
+        self.sleep = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.run_gh.return_value = self.MERGED + "\n"
+
+    def thread(self, number, updated_at=AFTER):
+        return {"id": str(number), "updated_at": updated_at, "subject": {
+            "url": f"https://api.github.com/repos/ArloL/x/pulls/{number}"}}
+
+    def cleared(self):
+        merge_bot_prs.clear_notification(make_pr())
+        return [call.args[0]["id"] for call in self.mark_done.call_args_list]
+
+    def test_only_the_pr_itself(self):
+        no_url = {"id": "9", "updated_at": self.AFTER, "subject": {"url": None}}
+        self.paginated.return_value = [no_url, self.thread(11), self.thread(1)]
+        self.assertEqual(self.cleared(), ["1"])
+        self.sleep.assert_not_called()
+
+    def test_waits_for_the_merge_to_reach_it(self):
+        self.paginated.side_effect = [[], [self.thread(1, self.BEFORE)], [self.thread(1)]]
+        self.assertEqual(self.cleared(), ["1"])
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_clears_an_old_one_after_waiting(self):
+        self.paginated.return_value = [self.thread(1, self.BEFORE)]
+        self.assertEqual(self.cleared(), ["1"])
+
+    def test_no_notification(self):
+        self.paginated.return_value = []
+        self.assertEqual(self.cleared(), [])
+
+    def test_error_does_not_escape(self):
+        for error in (GhError("nope"), ValueError("bad json")):
+            with self.subTest(error):
+                self.paginated.side_effect = error
+                self.assertEqual(self.cleared(), [])
+
+
+class ClearAfterMergeTest(TestCase):
+    def test_only_merged_prs(self):
+        self.patch("get_pr", return_value=make_pr())
+        process = self.patch("process_pr")
+        for outcome, calls in (("merged", 1), ("closed", 0), ("ci-failed", 0)):
+            with self.subTest(outcome):
+                self.clear_notification.reset_mock()
+                process.return_value = outcome
+                merge_bot_prs.process_and_log(found(1))
+                self.assertEqual(self.clear_notification.call_count, calls)
 
 
 class PushesTagsTest(unittest.TestCase):
