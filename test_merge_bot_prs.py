@@ -247,6 +247,56 @@ class ProcessPrTest(TestCase):
         self.assertIn("--disable-auto", run_gh.call_args.args[0])
 
 
+class RebaseRequestedTest(TestCase):
+    TICKED = "- [x] <!-- rebase-check -->"
+
+    def setUp(self):
+        super().setUp()
+        self.slept = 0
+        self.patch("changed_workflow_files", return_value=[])
+        self.patch("compare_counts", return_value=(1, 1))
+        patcher = mock.patch.object(merge_bot_prs.time, "sleep", side_effect=self.sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.slept += seconds
+        if self.slept > 24 * 60 * 60:
+            self.fail("waits forever")
+
+    def process(self, **overrides):
+        pr = make_pr(**overrides)
+        self.patch("get_pr", return_value=pr)
+        return merge_bot_prs.process_pr(pr)
+
+    def test_conflicted_renovate_pr_is_not_waited_for(self):
+        self.assertEqual(
+            self.process(body=self.TICKED, mergeStateStatus="DIRTY"), "dirty")
+        self.assertEqual(self.slept, 0)
+
+    def test_conflict_hidden_by_unknown_is_not_waited_for(self):
+        dirty = make_pr(body=self.TICKED, mergeStateStatus="DIRTY")
+        self.patch("get_pr", return_value=dirty)
+        self.assertEqual(
+            merge_bot_prs.process_pr({**dirty, "mergeStateStatus": "UNKNOWN"}), "dirty")
+        self.assertLess(self.slept, 60)
+
+    def test_wait_is_bounded(self):
+        dependabot = {"author": {"login": "app/dependabot"},
+                      "body": "Dependabot is rebasing this PR", "mergeStateStatus": "DIRTY"}
+        for overrides in ({"body": self.TICKED, "mergeStateStatus": "BEHIND"},
+                          {"body": "", "mergeStateStatus": "BEHIND"}, dependabot):
+            with self.subTest(overrides):
+                self.slept = 0
+                self.patch("get_pr", return_value=make_pr(**overrides))
+                self.assertIsNone(merge_bot_prs.wait_for_rebase(make_pr(**overrides)))
+                self.assertEqual(self.slept, 30 * 60)
+
+    def test_giving_up_is_an_outcome(self):
+        self.assertEqual(
+            self.process(body=self.TICKED, mergeStateStatus="BEHIND"), "rebase-stalled")
+
+
 class ClearNotificationTest(unittest.TestCase):
     MERGED = "2026-12-24T09:40:00Z"
     BEFORE = "2026-12-24T08:00:00Z"

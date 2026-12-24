@@ -15,7 +15,7 @@ uv run merge_bot_prs.py
 2. For each repository (in parallel), fetches all open pull requests authored by `app/dependabot` or `app/renovate`.
 3. In each repository, first merges one PR that changes a file in `.github/workflows/` but is green and up to date. Then takes the PRs that change no such file and enables GitHub's auto-merge on those still waiting for required checks, so they merge even if the script stops.
 4. For each PR (serially per repo, the ones changing workflow files last):
-   - If a rebase is already in progress (dependabot body text or renovate's rebase checkbox is checked), waits until the rebase finishes and the PR is up to date.
+   - If a rebase is already in progress (dependabot body text or renovate's rebase checkbox is checked), waits up to 30 minutes for the PR to be up to date. A conflicted PR whose renovate checkbox is already checked is left for the next run.
    - If the PR changes a file in `.github/workflows/` and is behind the base branch:
      - For dependabot: rebases the branch directly with `gh pr update-branch --rebase` (asking dependabot to rebase itself does not work when the PR is only behind on unrelated commits).
      - For renovate: checks the rebase checkbox in the PR body (unless already checked, in which case just waits).
