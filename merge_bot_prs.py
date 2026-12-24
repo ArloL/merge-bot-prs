@@ -410,6 +410,24 @@ def changed_workflow_files(pr):
     return [file for file in files if file["filename"].startswith(WORKFLOW_DIR)]
 
 
+@functools.cache
+def pushes_tags(repository):
+    """True if the repo has any tag."""
+    count = run_gh(["api", f"repos/{repository}/tags?per_page=1", "--jq", "length"],
+                   label=f"[{repository}]")
+    return int(count) > 0
+
+
+def needs_coordination(pr):
+    """True if it must be rebased and merged on its own.
+
+    GitHub refuses a tag push from GITHUB_TOKEN once base has newer workflow
+    files, so this only matters in repos that push tags.
+    """
+    # Not the label: renovate labels version pins in workflows `regex`.
+    return bool(changed_workflow_files(pr)) and pushes_tags(pr["repository"])
+
+
 def workflow_diff_problem(pr):
     """Reason a workflow file change is not a plain action bump, or None.
 
@@ -1117,8 +1135,7 @@ def process_pr(pr, debug=False):
     if merge_state in {"DIRTY", "DRAFT"}:
         return merge_state.lower()
 
-    # Not the label: renovate labels version pins in workflows `regex`.
-    if changed_workflow_files(pr):
+    if needs_coordination(pr):
         fresh = rebase_when_behind(pr, debug)
         if fresh is None:
             # Falling through here would read CI off the old head and merge on
@@ -1208,13 +1225,13 @@ def process_pr(pr, debug=False):
 
 def split_by_coordination(prs):
     """(uncoordinated, workflow): PRs that need no rebase before merging, and
-    those that do because they change workflow files."""
+    those that do (`needs_coordination`)."""
     uncoordinated, workflow = [], []
     for pr in prs:
         try:
-            group = workflow if changed_workflow_files(pr) else uncoordinated
+            group = workflow if needs_coordination(pr) else uncoordinated
         except Exception as error:  # noqa: BLE001 - must not lose the tally
-            log(pr["label"], f"cannot tell what it changes, goes last: {error}")
+            log(pr["label"], f"cannot tell whether it needs a rebase, goes last: {error}")
             group = workflow
         group.append(pr)
     return uncoordinated, workflow
