@@ -13,7 +13,7 @@ import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from merge_bot_prs import BOT_COMMIT_LOGINS, GhError, log, paginated, run_gh
+from merge_bot_prs import BOT_COMMIT_LOGINS, GhError, log, mark_done, paginated, run_gh
 
 # The PR lookups are one API call each and the inbox runs to hundreds of
 # threads, so they are spread over a pool. Everything else here is serial.
@@ -45,14 +45,6 @@ def is_merged_bot_pr(notification, label=""):
         return False
     pr = json.loads(run_gh(["api", url], label=label))
     return pr["user"]["login"] in BOT_COMMIT_LOGINS and pr["merged"]
-
-
-def mark_done(notification, label=""):
-    """Mark a thread done -- PATCH would only mark it read, which keeps it in
-    the inbox. `?all=true` goes on listing done threads afterwards, so the
-    unread count is the only way to see this worked."""
-    run_gh(["api", "--silent", "--method", "DELETE",
-            f"/notifications/threads/{notification['id']}"], label=label)
 
 
 def classify(notification, organization, label=""):

@@ -1303,7 +1303,43 @@ def process_and_log(pr, debug=False):
         track_base_build(pr)  # again, because GitHub may have merged it itself
     elapsed = round(time.monotonic() - started)
     log(pr["label"], f"outcome={outcome} in {elapsed}s")
+    if outcome == "merged":
+        clear_notification(pr)
     return pr["label"], outcome, elapsed
+
+
+def mark_done(notification, label=""):
+    """Mark a thread done -- PATCH would only mark it read, which keeps it in
+    the inbox. `?all=true` goes on listing done threads afterwards, so the
+    unread count is the only way to see this worked."""
+    run_gh(["api", "--silent", "--method", "DELETE",
+            f"/notifications/threads/{notification['id']}"], label=label)
+
+
+def clear_notification(pr, poll_interval=5, max_attempts=4):
+    """Mark the notification of a merged PR done; no exception escapes.
+
+    The merge itself updates the notification a second or two later, which
+    would bring one cleared too early back into the inbox.
+    """
+    repository, label = pr["repository"], pr["label"]
+    suffix = f"/pulls/{pr['number']}"
+    try:
+        merged_at = run_gh(["api", f"repos/{repository}{suffix}",
+                            "--jq", ".merged_at"], label=label).strip()
+        for attempt in range(max_attempts):
+            if attempt:
+                time.sleep(poll_interval)
+            found = [thread for thread in paginated(
+                         f"repos/{repository}/notifications?all=true&per_page=100", label)
+                     if (thread["subject"].get("url") or "").endswith(suffix)]
+            if any(thread["updated_at"] >= merged_at for thread in found):
+                break
+        for thread in found:
+            mark_done(thread, label)
+            log(label, "notification cleared")
+    except Exception as error:  # noqa: BLE001 - must not lose the tally
+        log(label, f"notification not cleared: {error}")
 
 
 @contextlib.contextmanager
