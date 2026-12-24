@@ -37,6 +37,7 @@ class TestCase(unittest.TestCase):
         self.builds = self.patch("_builds", new={})
         self.track_base_build = self.patch("track_base_build")
         self.watch_base_build = self.patch("watch_base_build", return_value=None)
+        self.pushes_tags = self.patch("pushes_tags", return_value=True)
 
     def patch(self, name, **kwargs):
         patcher = mock.patch.object(merge_bot_prs, name, **kwargs)
@@ -245,6 +246,56 @@ class ProcessPrTest(TestCase):
         self.assertIn("--disable-auto", run_gh.call_args.args[0])
 
 
+class PushesTagsTest(unittest.TestCase):
+    def setUp(self):
+        merge_bot_prs.pushes_tags.cache_clear()
+        self.addCleanup(merge_bot_prs.pushes_tags.cache_clear)
+        patcher = mock.patch.object(merge_bot_prs, "run_gh")
+        self.run_gh = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_count_decides(self):
+        for output, expected in (("1\n", True), ("0\n", False)):
+            with self.subTest(output):
+                merge_bot_prs.pushes_tags.cache_clear()
+                self.run_gh.return_value = output
+                self.assertIs(merge_bot_prs.pushes_tags("ArloL/x"), expected)
+
+    def test_asks_once_per_repository(self):
+        self.run_gh.return_value = "0\n"
+        for repository in ("ArloL/x", "ArloL/x", "ArloL/y"):
+            merge_bot_prs.pushes_tags(repository)
+        self.assertEqual(self.run_gh.call_count, 2)
+
+    def test_error_is_asked_again(self):
+        self.run_gh.side_effect = [GhError("nope"), "1\n"]
+        with self.assertRaises(GhError):
+            merge_bot_prs.pushes_tags("ArloL/x")
+        self.assertIs(merge_bot_prs.pushes_tags("ArloL/x"), True)
+
+
+class UpFrontRebaseTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.patch("changed_workflow_files", return_value=["w"])
+        self.rebase = self.patch("rebase_when_behind", return_value=None)
+        self.pr = make_pr(mergeStateStatus="CLEAN", statusCheckRollup=[PASSED])
+        self.patch("wait_for_clean", return_value={**self.pr, "state": "MERGED"})
+
+    def test_repo_with_tags_is_rebased(self):
+        self.assertEqual(merge_bot_prs.process_pr(self.pr), "rebase-stalled")
+
+    def test_repo_without_tags_is_not(self):
+        self.pushes_tags.return_value = False
+        self.assertEqual(merge_bot_prs.process_pr(self.pr), "merged")
+        self.rebase.assert_not_called()
+
+    def test_failed_lookup_does_not_merge(self):
+        self.pushes_tags.side_effect = GhError("nope")
+        with self.assertRaises(GhError):
+            merge_bot_prs.process_pr(self.pr)
+
+
 def found(number):
     """A PR as get_all_prs returns it."""
     return {"number": number, "repository": "ArloL/x", "label": f"[ArloL/x#{number}]"}
@@ -272,6 +323,19 @@ class OrderTest(TestCase):
         first, last = merge_bot_prs.split_by_coordination([found(n) for n in (1, 2, 3, 4)])
         self.assertEqual([pr["number"] for pr in first], [2, 4])
         self.assertEqual([pr["number"] for pr in last], [1, 3])
+
+    def test_nothing_is_coordinated_without_tags(self):
+        self.workflow = {1, 3}
+        self.pushes_tags.return_value = False
+        first, last = merge_bot_prs.split_by_coordination([found(n) for n in (1, 2, 3)])
+        self.assertEqual([pr["number"] for pr in first], [1, 2, 3])
+        self.assertEqual(last, [])
+
+    def test_failed_tag_lookup_goes_last(self):
+        self.pushes_tags.side_effect = GhError("nope")
+        first, last = merge_bot_prs.split_by_coordination([found(1), found(2)])
+        self.assertEqual([pr["number"] for pr in first], [2])
+        self.assertEqual([pr["number"] for pr in last], [1])
 
     def test_lookup_error_goes_last(self):
         def lookup(pr):
