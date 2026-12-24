@@ -814,13 +814,21 @@ def retry_lost_jobs(pr):
     return pr
 
 
+# A guess. Renovate can leave the box ticked for days on a PR it has abandoned.
+REBASE_TIMEOUT = 30 * 60
+
+
 def wait_for_rebase(pr, poll_interval=15):
+    """The PR once the bot has rebased it or it is closed, None on timeout."""
     waited = 0
     while True:
         pr = get_pr(pr)
         if not is_open(pr):
             log(pr["label"], f"{pr['state']} while waiting for rebase")
             return pr
+        if waited >= REBASE_TIMEOUT:
+            log(pr["label"], f"not rebased after {waited}s, giving up")
+            return None
         if is_currently_rebasing(pr):
             log(pr["label"], f"rebasing, waiting {poll_interval}s (waited {waited}s)...")
             time.sleep(poll_interval)
@@ -1119,13 +1127,19 @@ def process_pr(pr, debug=False):
     if not is_open(pr):
         return pr["state"].lower()
 
-    if is_currently_rebasing(pr):
-        log(pr["label"], "bot is rebasing, waiting...")
-        pr = wait_for_rebase(pr)
-        if not is_open(pr):
-            return pr["state"].lower()
-
     pr = wait_for_known_merge_state(pr)
+    # A ticked box on a conflicted PR is a request, not a rebase in progress:
+    # renovate never acts on it once the version is superseded.
+    requested_only = pr["mergeStateStatus"] == "DIRTY" and rebase_already_triggered(pr)
+    if is_open(pr) and is_currently_rebasing(pr) and not requested_only:
+        log(pr["label"], "bot is rebasing, waiting...")
+        fresh = wait_for_rebase(pr)
+        if fresh is None:
+            return "rebase-stalled"
+        pr = wait_for_known_merge_state(fresh)
+    if not is_open(pr):
+        return pr["state"].lower()
+
     merge_state = pr["mergeStateStatus"]
     if merge_state == "DIRTY" and request_branch_regeneration(pr):
         # Same failure shape as not-rebasable: only the bot can resolve the
