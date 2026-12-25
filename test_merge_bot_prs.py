@@ -1,4 +1,5 @@
 import contextlib
+import json
 import unittest
 from unittest import mock
 
@@ -823,17 +824,46 @@ class BaseBuildTest(TestCase):
 
 class StartableTest(unittest.TestCase):
     def repos(self, names, active=()):
-        prs = [{"number": 1, "repository": f"ArloL/{name}"} for name in names]
+        prs = [{"number": 1, "repository": f"ArloL/{name}", "title": "bump x"}
+               for name in names]
         active = {f"ArloL/{name}" for name in active}
         return {r.split("/")[1] for r in merge_bot_prs.startable(prs, active)}
 
+    def tap_numbers(self, others=(), active=()):
+        """The tap PRs that start: 1 bumps rss-to-mail, 2 drifty, 3 an action."""
+        titles = ["chore(deps): update homebrew formula arlol/rss-to-mail to v2612.0.124",
+                  "chore(deps): update dependency arlol/drifty to v2612",
+                  "chore(deps): update github/codeql-action action to v4.39.7"]
+        prs = [{"number": number, "repository": "ArloL/homebrew-tap", "title": title}
+               for number, title in enumerate(titles, 1)]
+        prs += [{"number": 9, "repository": f"ArloL/{name}", "title": "bump x"}
+                for name in others]
+        started = merge_bot_prs.startable(prs, {f"ArloL/{name}" for name in active})
+        return [pr["number"] for pr in started.get("ArloL/homebrew-tap", [])]
+
     def test_active_repo_is_not_topped_up(self):
         self.assertEqual(self.repos(["a", "b"], active=["a"]), {"b"})
+        self.assertEqual(self.tap_numbers(active=["homebrew-tap"]), [])
 
-    def test_tap_waits_for_everything_else(self):
-        self.assertEqual(self.repos(["a", "homebrew-tap"]), {"a"})
-        self.assertEqual(self.repos(["homebrew-tap"], active=["a"]), set())
-        self.assertEqual(self.repos(["homebrew-tap"]), {"homebrew-tap"})
+    def test_tap_pr_waits_only_for_its_own_formulas_repo(self):
+        self.assertEqual(self.tap_numbers(active=["drifty"]), [1, 3])
+        self.assertEqual(self.tap_numbers(others=["drifty"]), [1, 3])
+        self.assertEqual(self.tap_numbers(active=["music-stuff"]), [1, 2, 3])
+        self.assertEqual(self.tap_numbers(), [1, 2, 3])
+
+    def test_tap_does_not_start_when_all_its_prs_wait(self):
+        prs = [{"number": 2, "repository": "ArloL/homebrew-tap",
+                "title": "chore(deps): update dependency arlol/drifty to v2612"}]
+        self.assertEqual(merge_bot_prs.startable(prs, {"ArloL/drifty"}), {})
+
+
+class GetAllPrsTest(TestCase):
+    def test_carries_the_title(self):
+        run_gh = self.patch("run_gh", return_value=json.dumps([{
+            "number": 1, "title": "bump x", "repository": {"nameWithOwner": "ArloL/a"}}]))
+        self.assertEqual(merge_bot_prs.get_all_prs(quiet=True)[0]["title"], "bump x")
+        args = run_gh.call_args.args[0]
+        self.assertIn("title", args[args.index("--json") + 1].split(","))
 
 
 class UnexpectedErrorTest(TestCase):

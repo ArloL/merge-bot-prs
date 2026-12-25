@@ -43,8 +43,10 @@ _builds = {}  # (repository, sha), or a reservation object -> time started
 _builds_lock = threading.Lock()
 _builds_checked = float("-inf")
 
-# Every merge elsewhere releases a version and replaces this repo's PRs.
-RUN_LAST = {"arlol/homebrew-tap"}
+# Repos whose PRs follow releases of our other repos: a merge there releases a
+# version and replaces the PR here.
+FOLLOWS_RELEASES = {"arlol/homebrew-tap"}
+REPO_NAME = re.compile(r"[\w.-]+/[\w.-]+")
 
 # Repos are processed in parallel, so lines from different PRs interleave.
 # The timestamp is what makes the resulting log readable after the fact, and
@@ -161,7 +163,7 @@ def get_all_prs(organization="arlol", debug=False, quiet=False):
             "--owner", organization,
             "--author", author,
             "--state", "open",
-            "--json", "number,repository",
+            "--json", "number,repository,title",
             "--limit", "1000",
         ])
         found = json.loads(prs_output)
@@ -175,6 +177,7 @@ def get_all_prs(organization="arlol", debug=False, quiet=False):
         "number": pr["number"],
         "repository": pr["repository"]["nameWithOwner"],
         "label": f"[{pr['repository']['nameWithOwner']}#{pr['number']}]",
+        "title": pr["title"],
     } for pr in prs]
     if debug and not quiet:
         by_repo = Counter(pr["repository"] for pr in result)
@@ -1497,20 +1500,23 @@ def check_base_build(repository, views):
     return [(label, outcome, elapsed)] if outcome else []
 
 
+def awaits_release(pr, busy):
+    """True if the PR bumps a repo in `busy`, which may release a newer version."""
+    return (pr["repository"].lower() in FOLLOWS_RELEASES
+            and not busy.isdisjoint(REPO_NAME.findall(pr["title"].lower())))
+
+
 def startable(prs, active):
     """{repository: PRs} that may start now.
 
     A repo already working keeps its new PRs until its worker finishes: PRs
     within a repo must stay serial, since merging one puts the next behind.
     """
+    busy = {repo.lower() for repo in active} | {pr["repository"].lower() for pr in prs}
     by_repo = {}
     for pr in prs:
-        if pr["repository"] not in active:
+        if pr["repository"] not in active and not awaits_release(pr, busy):
             by_repo.setdefault(pr["repository"], []).append(pr)
-    last = {repo for repo in by_repo if repo.lower() in RUN_LAST}
-    if active or len(by_repo) > len(last):
-        for repo in last:
-            del by_repo[repo]
     return by_repo
 
 
@@ -1559,6 +1565,9 @@ def main():
                 log("[run]", f"round {rounds}: {sum(map(len, prs_by_repo.values()))} "
                              f"PRs across {len(prs_by_repo)} repos, "
                              f"processing repos in parallel")
+                for pr in fresh:
+                    if pr not in prs_by_repo.get(pr["repository"], []):
+                        log(pr["label"], f"waiting for a later round: {pr['title']}")
                 for repository, prs in prs_by_repo.items():
                     processed.update((p["repository"], p["number"]) for p in prs)
                     active.add(repository)
